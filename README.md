@@ -61,7 +61,7 @@ A language server answers from the compiler's binding graph: imports, re-exports
 - **`lsp_document_symbols`** — a file's symbol outline, to find a position
 - **`lsp_rename`** — the exact workspace edits for a rename, applied to disk (or previewed)
 
-Supported languages: c/cpp, go, java, lua, python, ruby, rust, svelte, typescript. TypeScript support is bundled; the other languages require their corresponding language-server binaries.
+**Language coverage** — 34 languages over 31 servers, detected by extension, then by exact filename (`Dockerfile`, `Gemfile`), then by a `#!` line for an extensionless script: typescript/javascript, c, cpp, python, rust, go, ruby, java, lua, svelte, html, css, scss, less, json, markdown, bash, yaml, vue, astro, dockerfile, php, csharp, kotlin, swift, scala, dart, zig, haskell, ocaml, nix, clojure, terraform, toml. TypeScript is bundled (its `tsc --lsp` ships inside the pack); every other server is one the machine or the project already has — `vscode-langservers-extracted` for html/css/json/markdown, `bash-language-server`, `yaml-language-server`, `@vue/language-server`, `@astrojs/language-server`, `dockerfile-language-server-nodejs`, `intelephense`, plus the native servers of each language. Python has three, tried in order: `ty server` (Astral's Rust checker — `uv tool install ty`), then `basedpyright-langserver`, then `pyright-langserver`; whichever exists first wins, and the project's own `node_modules/.bin` beats `PATH`. A **prompt section lists the supported languages of the current project** and tells the model to reach for `lsp_*` first on a single file — renaming a symbol, locating a definition, finding every reference — so it does not spend a call discovering that the language has no server. It is computed once per session and cached, and it rides in as its own `systemPromptOptions` section so pi patches only that section. They are not dependencies: nothing is pre-installed and nothing is pre-announced. The first call for a language whose server is missing returns that server's own error and its install hint. A server installed outside `PATH` can be pointed at with `dependencies["<command>"].path` in `decorated-pi.json`.
 
 #### Ask tool
 
@@ -72,9 +72,15 @@ Collect text, single-choice and multi-choice answers when the agent needs clarif
 
 #### PDF Reader
 
-`read_pdf` reads a PDF with the model configured for it. A document of ten pages or fewer goes to the provider whole; a longer one must be read in page ranges (`pages: "1-5"`, 1-indexed, at most twenty pages per call), which are rendered to images with poppler's `pdftoppm`. Rendering is what makes the page path portable: an image block works on every vision model, including providers whose API cannot receive a PDF document (Bedrock is refused the whole read with a message pointing at the page range it does accept). The page count comes from `pdfinfo` and is stated in the result (`[PDF: 42 pages, showing pages 11-15]`), so the model reads a long document in consecutive windows; asking for a whole read of one fails with the count and an example range. `read` is untouched — a `.pdf` path handed to it still returns the file's raw bytes.
+`read_pdf` reads a PDF one of two ways, decided by what the configuration can do.
 
-The model comes from `/dp-model` → PDF, falling back to the session's active model. Both poppler binaries are required: without `poppler-utils` a PDF cannot be read at all. `/dp-settings` reports the missing binary and takes a path override for it.
+A model whose API carries a PDF document (Anthropic's native `document` block, Google's `inlineData`) reads the whole file in one request — text layer plus vision, the most faithful read available.
+
+Everything else is read locally, with no model and no external binary: pdfjs — shipped as `unpdf`, which bundles the engine in 3.5 MB instead of 38 — extracts the text layer in reading order, and embedded images are downscaled to 2000 px, re-encoded as JPEG and written under `<tmp>/decorated-pi/pdf/<hash>/`, with an `[image: /path (WxH)]` placeholder where each one sits on the page — so a figure stays attached to its caption. Encoding is `sharp` (libvips/mozjpeg): one pass for the 2000 px downscale and the JPEG, 22 ms and a 77 KB page for 2000×1414 pixels. A scan (no text layer) says so and lists its page images. The text is normalized: control and private-use characters dropped, runs of spaces collapsed, a word hyphenated across a line break rejoined, bare page numbers dropped, one `[page N]` marker per page.
+
+`pages` (`"1-5"`, 1-indexed) asks for a window, which only local extraction can honour, so it always takes that path; images follow the window (20 pages per call). The page count is stated in the result, so a long document is read in consecutive windows. A document model that refuses the file gets its own error back, with the page count, the size and a `pages` suggestion appended. `read` is untouched — a `.pdf` path handed to it still returns the file's raw bytes.
+
+The model comes from `/dp-model` → PDF, falling back to the session's active model — and only when its API can carry a document, which `/dp-model` enforces by listing only those models. A configured model that cannot is cleared on the next read, with a warning, and that read is extracted locally. Without a model, `read_pdf` still works: the local path needs no provider at all.
 
 ### 3. Web Access
 
@@ -165,7 +171,7 @@ Runtime settings live in `~/.pi/agent/decorated-pi.json`. Run `/dp-settings` to 
 ```
 
 - `modules` can be toggled on/off to enable/disable features. All are enabled by default.
-- `dependencies[binaryName].path` overrides the lookup location for a binary (file or directory). `dependencies[binaryName].dontBother` silences missing-dependency notifications for that binary. Both are optional.
+- `dependencies[binaryName].path` overrides the lookup location for a binary (file or directory). `dependencies[binaryName].dontBother` silences missing-dependency notifications for that binary. Both are optional. `wakatime-cli` and `codegraph` are the two binaries `/dp-settings → Dependencies` lists; a language server is configured the same way in the file, and reports itself through its own tool error when it is absent.
 
 ## License
 

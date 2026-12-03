@@ -177,9 +177,6 @@ export function registerLspTools(pi: ExtensionAPI, manager: LspServerManager): v
     label: "LSP: definition",
     description: "Find where a symbol is defined, resolved by the language server. Pass a one-based line and character from the file.",
     promptSnippet: "Resolve a symbol's definition through the language server",
-    promptGuidelines: [
-      "Prefer lsp_definition over grepping for a definition: the server follows imports, re-exports and overloads that a text search misses.",
-    ],
     renderCall: makeCallRenderer({ title: "lsp_definition", subject: "symbol" }),
     renderResult: makeLocationResultRenderer("definition"),
     parameters: Type.Object({
@@ -213,9 +210,6 @@ export function registerLspTools(pi: ExtensionAPI, manager: LspServerManager): v
     label: "LSP: references",
     description: "List every reference to a symbol, resolved by the language server. Pass a one-based line and character from the file.",
     promptSnippet: "Find all references to a symbol through the language server",
-    promptGuidelines: [
-      "Call lsp_references before changing a symbol's signature or meaning: it finds every call site the language server can see, including ones in files you have not opened.",
-    ],
     renderCall: makeCallRenderer({
       title: "lsp_references",
       subject: "symbol",
@@ -263,9 +257,6 @@ export function registerLspTools(pi: ExtensionAPI, manager: LspServerManager): v
     label: "LSP: document symbols",
     description: "Outline a file's symbols (classes, functions, properties) with their positions, as the language server sees them.",
     promptSnippet: "Outline a file's symbols through the language server",
-    promptGuidelines: [
-      "Use lsp_document_symbols to find the line of a symbol before calling lsp_definition, lsp_references or lsp_rename, which need a position.",
-    ],
     renderCall: makeCallRenderer({ title: "lsp_document_symbols", subject: "path" }),
     renderResult: renderSymbolsResult,
     parameters: Type.Object({
@@ -303,11 +294,6 @@ export function registerLspTools(pi: ExtensionAPI, manager: LspServerManager): v
       "Set preview to true to get the exact edits without writing anything.",
     ].join(" "),
     promptSnippet: "Rename a symbol everywhere via the language server",
-    promptGuidelines: [
-      "Prefer lsp_rename over hand-editing a name: the server produces the exact edits across every file that references the symbol.",
-      "After an applied rename, read a renamed file again before patching it: the rename changed it on disk.",
-      "Get the position from lsp_document_symbols or lsp_references first; a position that holds no symbol returns no edits.",
-    ],
     renderCall: makeCallRenderer({
       title: "lsp_rename",
       subject: "symbol",

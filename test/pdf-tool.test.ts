@@ -1,49 +1,35 @@
 /**
- * Tests for tools/pdf/index.ts — the `read_pdf` tool the model calls: its
- * declared surface and what one call does end to end.
+ * `read_pdf` — the tool the model calls: its declared surface, and what one call
+ * does end to end with a document model, without one, and with a configured
+ * model that cannot carry the file.
  */
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { listPdfBinaryNames, registerPdfReaderTools } from "../tools/pdf/index.js";
-import { setPdfModelKey } from "../settings.js";
+import { registerPdfReaderTools } from "../tools/pdf/index.js";
+import { MAX_IMAGE_PAGES_PER_CALL } from "../tools/pdf/extract.js";
+import { getPdfModelKey, setPdfModelKey } from "../settings.js";
+import { buildScannedPdf, buildTextPdf } from "./pdf-fixture.js";
 import { agentDir } from "./agent-dir.js";
 
-const execFileSyncMock = vi.hoisted(() => vi.fn());
-vi.mock("node:child_process", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("node:child_process")>();
-  return { ...actual, execFileSync: execFileSyncMock };
-});
-
-/** What `pdfinfo` prints, trimmed to the two lines the tool reads. */
-function mockBinaries({ pages = 2, encrypted = false } = {}): void {
-  execFileSyncMock.mockImplementation((binary: string, args: string[]) => {
-    // poppler is resolved through the dependency resolver, so the argument is an
-    // absolute path on this machine.
-    const name = binary.split("/").pop();
-    if (name === "pdfinfo") {
-      return `Title:           fixture\nPages:           ${pages}\nEncrypted:       ${encrypted ? "yes" : "no"}\n`;
-    }
-    if (name === "pdftoppm") {
-      const prefix = args[args.length - 1];
-      const start = Number(args[args.indexOf("-f") + 1]);
-      const end = Number(args[args.indexOf("-l") + 1]);
-      for (let page = start; page <= end; page++) fs.writeFileSync(`${prefix}-${page}.jpg`, `jpeg-${page}`);
-      return "";
-    }
-    throw new Error(`unexpected binary: ${binary}`);
-  });
-}
-
-function writePdf(name: string, body = "%PDF-1.7\ncontent"): string {
+function writePdf(name: string, body = buildTextPdf(2, 1)): string {
   const file = path.join(agentDir(), name);
   fs.writeFileSync(file, body);
   return file;
 }
 
-const activeModel = {
+const documentModel = {
   id: "gemini-2.5-flash",
+  provider: "google",
+  api: "google-generative-ai",
+  input: ["text", "image"],
+} as any;
+
+/** The shape people configure against an OpenAI-compatible gateway: images yes,
+ *  PDF document no. */
+const gatewayModel = {
+  id: "gemini-3.8-flash-high",
   provider: "gemini-ops",
   api: "openai-completions",
   input: ["text", "image"],
@@ -67,13 +53,32 @@ function declaredTool(): any {
   return tool;
 }
 
-function ctxFor(runtime: any, model: any = activeModel): any {
-  return { cwd: agentDir(), hasUI: false, model, modelRegistry: runtime };
+interface CtxOptions {
+  model?: any;
+  runtime?: any;
+  notify?: (message: string, level?: string) => void;
 }
 
-async function readPdf(params: Record<string, unknown>, runtime: any, model: any = activeModel) {
+function ctxFor(options: CtxOptions = {}) {
+  // "model" in options, not a default parameter: a case that passes an explicit
+  // undefined is testing the no-model path.
+  const model = "model" in options ? options.model : documentModel;
+  return {
+    cwd: agentDir(),
+    hasUI: false,
+    model,
+    modelRegistry: options.runtime ?? runtimeStub(),
+    ui: { notify: options.notify ?? vi.fn() },
+  };
+}
+
+async function readPdf(
+  params: Record<string, unknown>,
+  options: CtxOptions = {},
+  onUpdate: ((partial: any) => void) | undefined = undefined,
+) {
   const tool = declaredTool();
-  return tool.execute("call-1", params, undefined, undefined, ctxFor(runtime, model));
+  return tool.execute("call-1", params, undefined, onUpdate, ctxFor(options));
 }
 
 describe("read_pdf tool declaration", () => {
@@ -82,204 +87,185 @@ describe("read_pdf tool declaration", () => {
 
     expect(tool.name).toBe("read_pdf");
     expect(tool.description).toContain("`read` returns their raw bytes");
-    expect(tool.description).toContain("must be read in page");
-    expect(tool.description).toContain("10 pages or fewer is read whole");
-    expect(tool.description).toContain("at most 20 pages");
+    expect(tool.description).toContain("images embedded in the document are written to disk");
+    expect(tool.description).toContain("The text layer is read directly");
+    expect(tool.description).toContain("Pass `pages`");
     expect(tool.promptSnippet).toContain("PDF");
-    expect(tool.promptGuidelines.join(" ")).toContain("read_pdf for .pdf paths");
+    // The snippet and the description carry the whole contract; a tool whose
+    // rules are already in its description does not also need rules in `rules`.
+    expect(tool.promptGuidelines).toBeUndefined();
 
     const pages = tool.parameters.properties.pages;
     expect(pages).toBeDefined();
     expect(pages.description).toContain('"1-5"');
-    expect(pages.description).toContain("At most 20 pages");
+    expect(pages.description).toContain(`At most ${MAX_IMAGE_PAGES_PER_CALL} pages`);
     expect(tool.parameters.required).toEqual(["path"]);
   });
 });
 
-describe("read_pdf execution", () => {
+describe("read_pdf without a document model", () => {
   beforeEach(() => {
     setPdfModelKey(null);
-    execFileSyncMock.mockReset();
-    mockBinaries();
   });
 
-  it("reads a short pdf whole and states its page count", async () => {
+  it("extracts the text locally", async () => {
     const runtime = runtimeStub();
-    const result = await readPdf({ path: writePdf("short.pdf") }, runtime);
+    const result = await readPdf({ path: writePdf("text.pdf", buildTextPdf(2, 1)) }, { model: gatewayModel, runtime });
 
     expect(result.isError).toBeUndefined();
-    expect(result.content[0].text).toContain("[PDF: 2 pages]");
-    expect(result.content[0].text).toContain("Extracted PDF contents");
-    expect(result.details).toMatchObject({ pdfModel: "gemini-ops/gemini-2.5-flash", pageCount: 2 });
-
-    const content = runtime.complete.mock.calls[0][1].messages[0].content;
-    expect(content[1].mimeType).toBe("application/pdf");
-  });
-
-  it("asks for a page range instead of sending a long pdf whole", async () => {
-    mockBinaries({ pages: 42 });
-    const runtime = runtimeStub();
-    const result = await readPdf({ path: writePdf("long.pdf") }, runtime);
-
-    expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain("Cannot read PDF");
-    expect(result.content[0].text).toContain("42 pages");
-    expect(result.content[0].text).toContain('pages: "1-10"');
+    expect(result.content[0].text).toContain("[page 1]");
+    expect(result.content[0].text).toContain("Page 1 line 1: hello world.");
+    expect(result.details).toMatchObject({ pageCount: 2, local: true, images: 0 });
     expect(runtime.complete).not.toHaveBeenCalled();
   });
 
-  it("renders the requested pages and sends them as image blocks", async () => {
-    mockBinaries({ pages: 12 });
-    const runtime = runtimeStub();
-    const result = await readPdf({ path: writePdf("window.pdf"), pages: "1-3" }, runtime);
+  it("writes the images out and lists them in the header", async () => {
+    const result = await readPdf({ path: writePdf("scan.pdf", buildScannedPdf(2)) }, { model: gatewayModel });
 
     expect(result.isError).toBeUndefined();
-    expect(result.content[0].text).toContain("[PDF: 12 pages, showing pages 1-3]");
-    expect(result.details).toMatchObject({ pageCount: 12, pages: "1-3" });
-
-    const images = runtime.complete.mock.calls[0][1].messages[0].content.filter((part: any) => part.type === "image");
-    expect(images).toHaveLength(3);
-    expect(images.every((part: any) => part.mimeType === "image/jpeg")).toBe(true);
+    expect(result.details).toMatchObject({ pageCount: 2, local: true, images: 2 });
+    expect(result.content[0].text).toContain("[no text layer in this PDF: 2 pages, the content is images]");
+    expect(result.content[0].text).toContain("2 images from pages 1-2 in");
+    expect(result.content[0].text).toMatch(/\[image: \/.*p001-1\.jpg \(400×300\)\]/);
+    expect(fs.existsSync(result.details.imagesDir)).toBe(true);
   });
 
-  it("clamps a window to the per-call cap and says so in the header", async () => {
-    mockBinaries({ pages: 42 });
-    const runtime = runtimeStub();
-    const result = await readPdf({ path: writePdf("clamped.pdf"), pages: "1-30" }, runtime);
+  it("reads the requested window of images", async () => {
+    const result = await readPdf({ path: writePdf("window.pdf", buildScannedPdf(5)), pages: "2-3" }, { model: gatewayModel });
 
-    expect(result.content[0].text).toContain("showing pages 1-20");
-    expect(result.content[0].text).toContain("requested 1-30");
-    // one prompt block plus the twenty rendered pages
-    expect(runtime.complete.mock.calls[0][1].messages[0].content).toHaveLength(21);
+    expect(result.details).toMatchObject({ pageCount: 5, local: true, images: 2, pages: "2-3" });
+    expect(result.content[0].text).toContain("2 images from pages 2-3");
   });
 
-  it("rejects a range that starts past the last page", async () => {
-    mockBinaries({ pages: 12 });
-    const runtime = runtimeStub();
-    const result = await readPdf({ path: writePdf("past-end.pdf"), pages: "50-60" }, runtime);
-
-    expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain("starts past the last page");
-    expect(runtime.complete).not.toHaveBeenCalled();
-  });
-
-  it("teaches the accepted formats when the pages value is invalid", async () => {
-    const runtime = runtimeStub();
-    const result = await readPdf({ path: writePdf("invalid.pdf"), pages: "abc" }, runtime);
-
-    expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain('Invalid pages parameter: "abc".');
-    expect(result.content[0].text).toContain('Use formats like "1-5", "3", or "10-20". Pages are 1-indexed.');
-    expect(runtime.complete).not.toHaveBeenCalled();
-  });
-
-  it("treats an empty pages value as omitted", async () => {
-    const runtime = runtimeStub();
-    const result = await readPdf({ path: writePdf("empty-pages.pdf"), pages: "" }, runtime);
+  it("works when no model is available at all", async () => {
+    const result = await readPdf({ path: writePdf("no-model.pdf", buildTextPdf(1, 1)) }, { model: undefined });
 
     expect(result.isError).toBeUndefined();
-    expect(result.content[0].text).toContain("[PDF: 2 pages]");
+    expect(result.content[0].text).toContain("Page 1 line 1: hello world.");
+    expect(result.details.local).toBe(true);
+  });
+});
+
+describe("read_pdf with a document model", () => {
+  beforeEach(() => {
+    setPdfModelKey(null);
   });
 
-  it("refuses an encrypted pdf with poppler's own wording", async () => {
-    mockBinaries({ pages: 4, encrypted: true });
+  it("uses the session model when its API carries a document", async () => {
     const runtime = runtimeStub();
-    const result = await readPdf({ path: writePdf("locked.pdf") }, runtime);
+    const result = await readPdf({ path: writePdf("doc.pdf", buildTextPdf(2)) }, { model: documentModel, runtime });
 
-    expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain("password protected");
-    expect(runtime.complete).not.toHaveBeenCalled();
+    expect(result.isError).toBeUndefined();
+    expect(result.details).toMatchObject({ pageCount: 2, pdfModel: "google/gemini-2.5-flash" });
+    expect(result.details.local).toBeUndefined();
+    expect(runtime.complete).toHaveBeenCalledTimes(1);
+    expect(runtime.complete.mock.calls[0][1].messages[0].content[1].mimeType).toBe("application/pdf");
   });
 
-  it("refuses a path that is not a pdf before shelling out", async () => {
-    const txt = path.join(agentDir(), "notes.txt");
-    fs.writeFileSync(txt, "just text");
-    const runtime = runtimeStub();
-    const result = await readPdf({ path: txt }, runtime);
-
-    expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain("not a PDF document");
-    expect(execFileSyncMock).not.toHaveBeenCalled();
-  });
-
-  it("reports a model that cannot carry a pdf", async () => {
-    const runtime = runtimeStub();
-    const textOnly = { provider: "reolink", id: "deepseek-flash", api: "openai-completions", input: ["text"] } as any;
-    const result = await readPdf({ path: writePdf("text-only.pdf") }, runtime, textOnly);
-
-    expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain("does not support PDF document input");
-  });
-
-  it("says so when no model is available at all", async () => {
-    const runtime = runtimeStub();
-    // Built by hand: the default parameter above would swallow an explicit undefined.
-    const result = await declaredTool().execute(
-      "call-1",
-      { path: writePdf("no-model.pdf") },
-      undefined,
-      undefined,
-      { cwd: agentDir(), hasUI: false, model: undefined, modelRegistry: runtime },
-    );
-
-    expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain("no model is available");
-  });
-
-  it("prefers the model configured through /dp-model over the active one", async () => {
-    setPdfModelKey("gemini-ops/gemini-3.8-flash-high");
-    const configured = { ...activeModel, id: "gemini-3.8-flash-high" };
+  it("prefers the model configured through /dp-model", async () => {
+    setPdfModelKey("google/gemini-2.5-flash");
+    const configured = { ...documentModel, id: "gemini-9" };
     const runtime = runtimeStub({ find: vi.fn().mockReturnValue(configured) });
 
-    const result = await readPdf({ path: writePdf("configured.pdf") }, runtime);
+    const result = await readPdf({ path: writePdf("configured.pdf", buildTextPdf(1)) }, { model: gatewayModel, runtime });
 
-    expect(result.details.pdfModel).toBe("gemini-ops/gemini-3.8-flash-high");
+    expect(result.details.pdfModel).toBe("google/gemini-9");
     expect(runtime.complete.mock.calls[0][0]).toBe(configured);
   });
 
-  it("surfaces a provider failure as a failed result", async () => {
+  it("reports the provider's refusal with the window escape", async () => {
     const runtime = runtimeStub({
-      complete: vi.fn().mockResolvedValue({ content: [], stopReason: "error", errorMessage: "401 Unauthorized" }),
+      complete: vi.fn().mockResolvedValue({
+        content: [],
+        stopReason: "error",
+        errorMessage: "unsupported image: application/pdf",
+      }),
     });
-    const result = await readPdf({ path: writePdf("failing.pdf") }, runtime);
+    const result = await readPdf({ path: writePdf("refused.pdf", buildTextPdf(3)) }, { model: documentModel, runtime });
 
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain("401 Unauthorized");
-  });
-});
-
-describe("read_pdf with a model that cannot take the document", () => {
-  const bedrock = { provider: "bedrock", id: "claude-3-7-sonnet", api: "bedrock-converse-stream", input: ["text", "image"] } as any;
-
-  beforeEach(() => {
-    setPdfModelKey(null);
-    execFileSyncMock.mockReset();
-    mockBinaries();
+    expect(result.content[0].text).toContain("unsupported image: application/pdf");
+    expect(result.content[0].text).toContain("the document has 3 pages");
+    expect(result.content[0].text).toContain('pages: "1-3"');
   });
 
-  it("refuses the whole read and points at the page range", async () => {
+  it("takes the local window when pages is passed", async () => {
     const runtime = runtimeStub();
-    const result = await readPdf({ path: writePdf("bedrock.pdf") }, runtime, bedrock);
+    const result = await readPdf(
+      { path: writePdf("windowed.pdf", buildScannedPdf(3)), pages: "1-3" },
+      { model: documentModel, runtime },
+    );
 
-    expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain("read it in page ranges instead");
+    expect(result.details.local).toBe(true);
+    expect(result.details.pdfModel).toBeUndefined();
     expect(runtime.complete).not.toHaveBeenCalled();
   });
+});
 
-  it("still reads a page range as images", async () => {
-    mockBinaries({ pages: 12 });
-    const runtime = runtimeStub();
-    const result = await readPdf({ path: writePdf("bedrock-pages.pdf"), pages: "1-2" }, runtime, bedrock);
+describe("read_pdf config validation", () => {
+  beforeEach(() => {
+    setPdfModelKey(null);
+  });
 
-    expect(result.isError).toBeUndefined();
-    expect(result.content[0].text).toContain("[PDF: 12 pages, showing pages 1-2]");
-    const images = runtime.complete.mock.calls[0][1].messages[0].content.filter((part: any) => part.type === "image");
-    expect(images).toHaveLength(2);
+  it("clears a configured model that cannot carry a document and reads locally", async () => {
+    setPdfModelKey("gemini-ops/gemini-3.8-flash-high");
+    const runtime = runtimeStub({ find: vi.fn().mockReturnValue(gatewayModel) });
+    const notify = vi.fn();
+
+    const result = await readPdf({ path: writePdf("invalid-model.pdf", buildTextPdf(1, 1)) }, { runtime, notify });
+
+    expect(result.details.local).toBe(true);
+    expect(getPdfModelKey()).toBeNull();
+    expect(notify).toHaveBeenCalledWith(
+      expect.stringContaining("cannot carry a PDF document"),
+      "warning",
+    );
+  });
+
+  it("clears a malformed key", async () => {
+    setPdfModelKey("not-a-key");
+    const notify = vi.fn();
+
+    const result = await readPdf({ path: writePdf("bad-key.pdf", buildTextPdf(1, 1)) }, { runtime: runtimeStub(), notify });
+
+    expect(result.details.local).toBe(true);
+    expect(getPdfModelKey()).toBeNull();
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining("not a provider/model key"), "warning");
+  });
+
+  it("keeps the setting when the model is not loaded in this session", async () => {
+    setPdfModelKey("google/gemini-2.5-flash");
+    const runtime = runtimeStub({ find: vi.fn().mockReturnValue(undefined) });
+
+    const result = await readPdf({ path: writePdf("missing-model.pdf", buildTextPdf(1, 1)) }, { runtime });
+
+    expect(result.details.local).toBe(true);
+    expect(getPdfModelKey()).toBe("google/gemini-2.5-flash");
   });
 });
 
-describe("pdf dependencies", () => {
-  it("names the poppler binaries the dependency list and the notice use", () => {
-    expect(listPdfBinaryNames()).toEqual(["pdfinfo", "pdftoppm"]);
+describe("read_pdf failures", () => {
+  it("refuses a path that is not a pdf", async () => {
+    const txt = path.join(agentDir(), "notes.txt");
+    fs.writeFileSync(txt, "just text");
+    const result = await readPdf({ path: txt });
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("not a PDF document");
+  });
+
+  it("reports an unreadable file", async () => {
+    const result = await readPdf({ path: path.join(agentDir(), "missing.pdf") });
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("Cannot read PDF");
+  });
+
+  it("teaches the accepted formats when the pages value is invalid", async () => {
+    const result = await readPdf({ path: writePdf("invalid.pdf", buildTextPdf(1)), pages: "abc" });
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("Invalid pages parameter");
+    expect(result.content[0].text).toContain('"1-5"');
   });
 });

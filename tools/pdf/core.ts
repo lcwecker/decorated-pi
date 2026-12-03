@@ -1,57 +1,49 @@
 /**
- * pdf core — read a PDF with a vision model.
+ * pdf core — read a PDF, either with a model that can carry the document or
+ * locally.
  *
- * A PDF of ten pages or fewer goes out whole, so the provider's own document
- * handling (text layer plus vision) applies: an Anthropic model receives a
- * native `document` block, every other API the `application/pdf` payload that
- * pi's converters already carry. A longer PDF is read in a page window —
- * `pdftoppm` renders those pages to JPEG and they travel as ordinary image
- * blocks, which every vision API accepts. `pdfinfo` supplies the page count and
- * the encryption flag.
+ * Two paths, decided by what the configuration can do:
  *
- * Requests go through pi's model runtime (`modelRegistry.complete`), the same
- * way image-vision does it, so authentication, baseUrl placeholders and
- * provider headers stay owned by the runtime. Anthropic's native `document`
- * block is the one shape pi-ai cannot produce — its converter hardcodes
- * `type: "image"` for every non-text block — so that path builds its own
- * request, with credentials still resolved by `getApiKeyAndHeaders`.
+ *   - A model whose API carries a PDF document (Anthropic's native `document`
+ *     block, Google's `inlineData`) reads the whole file: text layer plus vision
+ *     in one request, which is the most faithful read available.
+ *   - Everything else — no PDF model configured, an OpenAI-compatible gateway
+ *     (whose API has no file field at all), a `pages` window — is read locally
+ *     with pdfjs: text layer extracted, embedded images written to disk for the
+ *     model to `read` on demand. No provider call, no external binary.
  *
- * A model that cannot carry a document raises an error; there is no fallback.
+ * The provider has the final word on what it accepts: a document request that
+ * fails comes back with its own error, plus the page count and the `pages`
+ * escape. Nothing here guesses which gateway forwards files.
  */
 
-import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
-import { resolveDependency } from "../../settings.js";
+import {
+  MAX_IMAGE_PAGES_PER_CALL,
+  extractPdfLocally,
+  isPasswordError,
+  pageCountOf,
+  type ExtractedImage,
+} from "./extract.js";
 
 const PDF_MIME_TYPE = "application/pdf";
 const ANTHROPIC_API = "anthropic-messages";
 const ANTHROPIC_VERSION = "2023-06-01";
-const BEDROCK_API = "bedrock-converse-stream";
+const GOOGLE_GENERATIVE_AI_API = "google-generative-ai";
+const GOOGLE_VERTEX_API = "google-vertex";
+
+/** Output cap for one extraction. A reasoning model spends this budget on its
+ *  thinking first, and a long document is enough to exhaust a smaller cap
+ *  without producing an answer, so a truncated answer is reported as an error
+ *  rather than as an empty read. */
+const OUTPUT_TOKEN_CAP = 16_384;
 
 const DEFAULT_PDF_PROMPT =
   "Please extract and analyze this PDF document thoroughly, preserving text, table structures, headings, code, and key findings.";
-
-/** A PDF of this many pages or fewer is sent whole; beyond it `pages` is
- *  required. Both numbers mirror Claude Code's read tool. */
-export const WHOLE_PDF_PAGE_LIMIT = 10;
-export const MAX_PDF_PAGES_PER_CALL = 20;
-
-/** Resolution `pdftoppm` renders a page at. Claude Code renders its page ranges
- *  with the same binary and does not document its resolution, so this one is
- *  measured: a dense page lands around 300–450 KB at 150 dpi, which keeps a
- *  twenty-page window inside both the 32 MB request cap and the 5 MB per-image
- *  cap, while 110 dpi starts to hurt small type. */
-const RENDER_DPI = 150;
-
-/** The two poppler binaries the page path needs. `pdfinfo` also answers the
- *  encryption question, which is what lets an encrypted file fail with a
- *  sentence instead of a provider error. */
-export const PDF_INFO_BINARY = "pdfinfo";
-export const PDF_RENDER_BINARY = "pdftoppm";
 
 /** Runtime surface this module needs — the same two calls image-vision uses. */
 type ModelRuntime = Pick<ModelRegistry, "complete" | "getApiKeyAndHeaders">;
@@ -64,14 +56,22 @@ export function expandHome(filePath: string): string {
 
 export function isPdfFile(filePath: string): boolean {
   if (!filePath.toLowerCase().endsWith(".pdf")) return false;
+  let fd: number | undefined;
   try {
-    const fd = fs.openSync(filePath, "r");
+    fd = fs.openSync(filePath, "r");
     const buf = Buffer.alloc(5);
     const bytesRead = fs.readSync(fd, buf, 0, 5, 0);
-    fs.closeSync(fd);
     return bytesRead >= 5 && buf.toString("ascii", 0, 5) === "%PDF-";
   } catch {
     return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Already closed or never opened.
+      }
+    }
   }
 }
 
@@ -81,9 +81,7 @@ export interface PageRange {
 }
 
 /** Parse a `pages` value: `"1-5"`, `"3"` or `"10-20"`, 1-indexed. A bare
- *  number is accepted as well — models emit `pages: 3` often enough that
- *  rejecting it would cost a turn. Anything else returns undefined and the
- *  caller turns that into the format hint Claude Code's validator prints. */
+ *  number is accepted as well, for callers that bypass pi's argument coercion. */
 export function parsePageRange(value: unknown): PageRange | undefined {
   if (typeof value === "number") {
     return Number.isInteger(value) && value >= 1 ? { start: value, end: value } : undefined;
@@ -110,78 +108,23 @@ export function invalidPagesMessage(value: unknown): string {
     + "Use formats like \"1-5\", \"3\", or \"10-20\". Pages are 1-indexed.";
 }
 
-/** Poppler binaries go through the project's dependency resolver, so a path set
- *  in /dp-settings takes effect and the resolution is recorded for display. The
- *  bare name is the fallback, which leaves the lookup to PATH. */
-function poppler(name: string): string {
-  return resolveDependency(name) ?? name;
-}
-
-/** `pdfinfo` answers both questions the gate needs — the page count and whether
- *  the file is encrypted — from one process. An encrypted PDF may report no
- *  page count at all, so the caller reads `encrypted` first. */
-export function readPdfInfo(filePath: string): { pageCount: number; encrypted: boolean } {
-  const out = execFileSync(poppler(PDF_INFO_BINARY), [filePath], {
-    encoding: "utf-8",
-    timeout: 20_000,
-    maxBuffer: 4 * 1024 * 1024,
-  });
-  const pages = /^Pages:\s+(\d+)/m.exec(out);
-  return {
-    pageCount: pages ? Number(pages[1]) : 0,
-    encrypted: /^Encrypted:\s+yes/mi.test(out),
-  };
-}
-
-/** Render a page window to JPEGs with poppler. The page number is the trailing
- *  integer of each output name (`page-007.jpg`), which is what orders the
- *  blocks; `-singlefile` is left out so one path covers a one-page window and a
- *  twenty-page one alike. */
-export function renderPageRange(filePath: string, range: PageRange): Buffer[] {
-  const dir = fs.mkdtempSync(join(os.tmpdir(), "dp-pdf-"));
-  try {
-    execFileSync(poppler(PDF_RENDER_BINARY), [
-      "-f", String(range.start),
-      "-l", String(range.end),
-      "-r", String(RENDER_DPI),
-      "-jpeg", "-jpegopt", "quality=85",
-      filePath,
-      join(dir, "page"),
-    ], { timeout: 120_000, maxBuffer: 32 * 1024 * 1024 });
-
-    const rendered = fs.readdirSync(dir)
-      .filter((name) => name.endsWith(".jpg"))
-      .sort((a, b) => trailingNumber(a) - trailingNumber(b));
-    if (rendered.length === 0) {
-      throw new Error(`pdftoppm rendered no pages from '${filePath}'.`);
-    }
-    return rendered.map((name) => fs.readFileSync(join(dir, name)));
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+/** The window actually used: clamped to the document and to the per-call image
+ *  cap, and rejected when its first page lies past the end. The caller compares
+ *  it with what was asked for, so the result can report both. */
+export function windowFor(
+  requested: PageRange,
+  pageCount: number,
+  cap = MAX_IMAGE_PAGES_PER_CALL,
+): PageRange {
+  if (requested.start > pageCount) {
+    throw new Error(
+      `page range ${requested.start}-${requested.end} starts past the last page (the document has ${pageCount}).`,
+    );
   }
-}
-
-function trailingNumber(name: string): number {
-  const match = /(\d+)\.[^.]+$/.exec(name);
-  return match ? Number(match[1]) : 0;
-}
-
-function formatFileSize(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-}
-
-/** The page count is not something an API hands the model, so every result
- *  states it. That line is what lets the next call pick a range that exists. */
-export function pdfHeader(pageCount: number, range?: PageRange, requested?: PageRange): string {
-  const pages = pageCount === 1 ? "1 page" : `${pageCount} pages`;
-  if (!range) return `[PDF: ${pages}]`;
-
-  const shown = `showing pages ${range.start}-${range.end}`;
-  const clamped = requested && (requested.start !== range.start || requested.end !== range.end);
-  if (!clamped) return `[PDF: ${pages}, ${shown}]`;
-  return `[PDF: ${pages}, ${shown} (requested ${requested.start}-${requested.end}; `
-    + `${MAX_PDF_PAGES_PER_CALL} pages per call)]`;
+  return {
+    start: requested.start,
+    end: Math.min(requested.end, pageCount, requested.start + cap - 1),
+  };
 }
 
 function modelLabel(model: Model<any>): string {
@@ -197,21 +140,18 @@ function acceptsImages(model: Model<any>): boolean {
   return Array.isArray(input) && input.includes("image");
 }
 
-/** Whether the model can receive the PDF document itself — the whole-read path.
- *  Anthropic takes a native `document` block. Bedrock's converter maps an image
- *  block to jpeg/png/gif/webp only and throws on `application/pdf`, so a Bedrock
- *  model is never handed the file; it can still read its pages as images. */
-export function supportsPdfDocument(model: Model<any>): boolean {
-  if (isAnthropicMessages(model)) return true;
-  if ((model.api ?? "").toLowerCase() === BEDROCK_API) return false;
-  return acceptsImages(model);
-}
+/** APIs whose converter carries a PDF document: Anthropic gets a native
+ *  `document` block built here, and Google passes the mimeType through as
+ *  `inlineData`. An OpenAI-compatible gateway reaches the provider as an
+ *  `image_url` / `input_image` data URL, where `application/pdf` is rejected. */
+const DOCUMENT_APIS = new Set([ANTHROPIC_API, GOOGLE_GENERATIVE_AI_API, GOOGLE_VERTEX_API]);
 
-/** Whether the model accepts rendered page images — the page-window path. A
- *  model without image input has its block replaced by a placeholder by pi's
- *  own converter, so there is nothing to send. */
-export function supportsPdfInput(model: Model<any>): boolean {
-  return isAnthropicMessages(model) || acceptsImages(model);
+/** Whether this model can be handed the PDF file itself. This is the check
+ *  behind `/dp-model`, the config validation and the read path, so one answer
+ *  decides all three. */
+export function supportsPdfDocument(model: Model<any>): boolean {
+  if (!isAnthropicMessages(model) && !acceptsImages(model)) return false;
+  return DOCUMENT_APIS.has((model.api ?? "").toLowerCase());
 }
 
 /** Merge runtime-resolved headers, applying `null` values as deletions and
@@ -256,7 +196,7 @@ async function analyzePdfWithAnthropic(
     headers,
     body: JSON.stringify({
       model: model.id,
-      max_tokens: 8192,
+      max_tokens: OUTPUT_TOKEN_CAP,
       messages: [{
         role: "user",
         content: [
@@ -272,7 +212,17 @@ async function analyzePdfWithAnthropic(
     throw new Error(`PDF request to '${modelLabel(model)}' failed (${res.status}): ${await res.text()}`);
   }
 
-  const data = await res.json() as { content?: Array<{ type?: string; text?: string }> };
+  const data = await res.json() as {
+    content?: Array<{ type?: string; text?: string }>;
+    stop_reason?: string;
+  };
+  if (data.stop_reason === "max_tokens") {
+    throw new Error(
+      `PDF analysis with '${modelLabel(model)}' hit the ${OUTPUT_TOKEN_CAP}-token output cap before it finished; `
+      + "read a smaller page range.",
+    );
+  }
+
   const text = (data.content ?? [])
     .filter((part) => part.type === "text")
     .map((part) => part.text ?? "")
@@ -292,11 +242,11 @@ export async function analyzePdfWithModel(
 ): Promise<string> {
   if (!supportsPdfDocument(model)) {
     throw new Error(
-      `Model '${modelLabel(model)}' does not support PDF document input; read it in page ranges instead (pass \`pages\`).`,
+      `Model '${modelLabel(model)}' cannot carry a PDF document; read the file locally instead.`,
     );
   }
 
-  if ((model.api ?? "").toLowerCase() === ANTHROPIC_API) {
+  if (isAnthropicMessages(model)) {
     return analyzePdfWithAnthropic(model, pdfBuffer, runtime, prompt, signal);
   }
 
@@ -310,60 +260,31 @@ export async function analyzePdfWithModel(
       timestamp: Date.now(),
     }],
   }, {
-    maxTokens: 8192,
+    maxTokens: OUTPUT_TOKEN_CAP,
     signal: signal ?? AbortSignal.timeout(120_000),
   });
 
   return responseText(response, model);
 }
 
-/** Send rendered pages as image blocks — the one shape every vision API accepts,
- *  Anthropic included, which is why the page path needs no provider branch. */
-export async function analyzePdfPagesWithModel(
-  model: Model<any>,
-  pages: Buffer[],
-  runtime: ModelRuntime,
-  prompt = DEFAULT_PDF_PROMPT,
-  signal?: AbortSignal,
-): Promise<string> {
-  if (!supportsPdfInput(model)) {
-    throw new Error(
-      `Model '${modelLabel(model)}' does not accept image input, so its pages cannot be rendered for it.`,
-    );
-  }
-
-  const response = await runtime.complete(model, {
-    messages: [{
-      role: "user",
-      content: [
-        { type: "text", text: prompt },
-        ...pages.map((page) => ({
-          type: "image" as const,
-          data: page.toString("base64"),
-          mimeType: "image/jpeg",
-        })),
-      ],
-      timestamp: Date.now(),
-    }],
-  }, {
-    maxTokens: 8192,
-    signal: signal ?? AbortSignal.timeout(120_000),
-  });
-
-  return responseText(response, model);
-}
-
-/** Shared tail of both paths. `complete()` resolves instead of rejecting when
- *  the provider fails: a rejected payload (Bedrock refuses `application/pdf`), a
- *  credential error and a timeout all arrive as an assistant message with
+/** Shared tail of both document paths. `complete()` resolves instead of rejecting
+ *  when the provider fails: a rejected payload (a gateway that will not take a
+ *  PDF), a credential error and a timeout all arrive as an assistant message with
  *  `stopReason: "error"` or `"aborted"` plus an `errorMessage`. Reading only
  *  `content` would report every one of them as a successful "No text extracted
- *  from PDF." */
+ *  from PDF." A reasoning model that ran out of budget arrives the same way:
+ *  `stopReason: "length"` with an empty or half-written answer. */
 function responseText(response: AssistantMessage, model: Model<any>): string {
   if (response.stopReason === "error" || response.stopReason === "aborted") {
     throw new Error(
       `PDF analysis with '${modelLabel(model)}' failed (${response.stopReason}): `
       + (response.errorMessage ?? "the provider returned no error message"),
+    );
+  }
+  if (response.stopReason === "length") {
+    throw new Error(
+      `PDF analysis with '${modelLabel(model)}' hit the ${OUTPUT_TOKEN_CAP}-token output cap before it finished; `
+      + "read a smaller page range.",
     );
   }
 
@@ -375,35 +296,56 @@ function responseText(response: AssistantMessage, model: Model<any>): string {
   return text || "No text extracted from PDF.";
 }
 
-/** Everything a caller needs to report one extraction: the text, the page count
- *  behind the header, and the window that was actually rendered. */
-export interface PdfExtraction {
+/** Everything one read produced, in the shape the tool reports. */
+export interface PdfReadResult {
   text: string;
   pageCount: number;
-  /** The window that was rendered, already clamped. */
-  range?: PageRange;
-  /** The window that was asked for, kept so a clamp can be reported. */
-  requested?: PageRange;
+  /** The model that read the document whole, when one did. */
+  pdfModel?: string;
+  /** Local extraction details, when the file was read without a model. */
+  local?: {
+    imagesDir: string;
+    images: ExtractedImage[];
+    imageWindow: PageRange;
+    requested?: PageRange;
+    truncated: boolean;
+    textPages: number;
+  };
 }
 
-/** Read a PDF with `model`: the whole document when it is short, otherwise the
- *  page window `pages` asks for. Throws a teaching message when the file cannot
- *  be read as asked — a long document without a range, a range that does not
- *  exist, an encrypted file, or a provider failure. */
+/** Read a PDF.
+ *
+ *  `pages` asks for a window, which only local extraction can honour, so it
+ *  always takes the local path. Without `pages`, a configured document model
+ *  reads the whole file and anything else is extracted locally.
+ *
+ *  A provider that refuses the document gets its own error back, with the page
+ *  count and the `pages` escape appended — that is the moment to ask for a
+ *  window. */
 export async function extractPdf(
-  model: Model<any>,
+  model: Model<any> | undefined,
   filePath: string,
   runtime: ModelRuntime,
   pages?: unknown,
   signal?: AbortSignal,
-): Promise<PdfExtraction> {
-  const { pageCount, encrypted } = readPdfInfo(filePath);
-  if (encrypted) {
-    throw new Error("it is password protected. Try using a CLI tool to extract or convert the PDF.");
+  onStage?: (message: string) => void,
+): Promise<PdfReadResult> {
+  const stage = onStage ?? (() => {});
+
+  let pageCount: number;
+  try {
+    pageCount = await pageCountOf(filePath);
+  } catch (error) {
+    if (isPasswordError(error)) {
+      throw new Error("it is password protected. Try using a CLI tool to extract or convert the PDF.");
+    }
+    throw error;
+  }
+  stage(`[PDF: ${pageCount === 1 ? "1 page" : `${pageCount} pages`}]`);
+  if (pageCount < 1) {
+    throw new Error("it has no pages.");
   }
 
-  // An empty string counts as left out: a client that serializes an unused
-  // optional field that way would otherwise read as an invalid range.
   const raw = pages === "" ? undefined : pages;
   let requested: PageRange | undefined;
   if (raw !== undefined) {
@@ -411,62 +353,112 @@ export async function extractPdf(
     if (!requested) throw new Error(invalidPagesMessage(raw));
   }
 
-  if (requested) {
-    const range = windowFor(requested, pageCount);
-    const rendered = renderPageRange(filePath, range);
-    return {
-      text: await analyzePdfPagesWithModel(model, rendered, runtime, DEFAULT_PDF_PROMPT, signal),
-      pageCount,
-      range,
-      requested,
-    };
+  const documentModel = model && supportsPdfDocument(model) ? model : undefined;
+
+  if (documentModel && !requested) {
+    stage(`Reading the document with ${modelLabel(documentModel)}…`);
+    try {
+      return {
+        text: await analyzePdfWithModel(
+          documentModel,
+          await fs.promises.readFile(filePath),
+          runtime,
+          DEFAULT_PDF_PROMPT,
+          signal,
+        ),
+        pageCount,
+        pdfModel: modelLabel(documentModel),
+      };
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`${reason} ${pageRangeHint(filePath, pageCount)}`);
+    }
   }
 
-  if (pageCount > WHOLE_PDF_PAGE_LIMIT) {
-    throw new Error(wholeReadRefusal(filePath, pageCount));
+  // Local path: `pages` picks the image window, the text covers the document
+  // from the start until the character ceiling is reached.
+  const imageWindow = requested
+    ? windowFor(requested, pageCount)
+    : { start: 1, end: Math.min(pageCount, MAX_IMAGE_PAGES_PER_CALL) };
+  stage(
+    imageWindow.end >= imageWindow.start
+      ? `Extracting text and image window ${imageWindow.start}-${imageWindow.end}…`
+      : "Extracting text…",
+  );
+
+  let extraction;
+  try {
+    extraction = await extractPdfLocally(filePath, imageWindow, signal);
+  } catch (error) {
+    if (isPasswordError(error)) {
+      throw new Error("it is password protected. Try using a CLI tool to extract or convert the PDF.");
+    }
+    throw error;
   }
 
+  const header = localHeader(extraction, requested, pageCount);
   return {
-    text: await analyzePdfWithModel(model, fs.readFileSync(filePath), runtime, DEFAULT_PDF_PROMPT, signal),
+    text: `${header}\n\n${extraction.text}`,
     pageCount,
+    local: {
+      imagesDir: extraction.imagesDir,
+      images: extraction.images,
+      imageWindow: extraction.imageWindow,
+      requested,
+      truncated: extraction.truncated,
+      textPages: extraction.textPages,
+    },
   };
 }
 
-/** The window actually rendered: clamped to the document and to the per-call
- *  cap, and rejected when its first page lies past the end. The caller compares
- *  it with what was asked for, so the header can report both. */
-export function windowFor(requested: PageRange, pageCount: number): PageRange {
-  if (requested.start > pageCount) {
-    throw new Error(
-      `page range ${requested.start}-${requested.end} starts past the last page (the document has ${pageCount}).`,
-    );
+/** The line above a locally extracted read: what was read, where the images
+ *  went, and — when a `pages` window was clamped — what was actually covered. */
+function localHeader(
+  extraction: { images: ExtractedImage[]; imagesDir: string; imageWindow: PageRange; truncated: boolean; textPages: number },
+  requested: PageRange | undefined,
+  pageCount: number,
+): string {
+  const pages = pageCount === 1 ? "1 page" : `${pageCount} pages`;
+  const { imageWindow } = extraction;
+  const parts = [`[PDF: ${pages}, read locally`];
+  if (extraction.textPages < pageCount) {
+    parts.push(`text from pages 1-${extraction.textPages}${extraction.truncated ? ", truncated" : ""}`);
   }
-  return {
-    start: requested.start,
-    end: Math.min(requested.end, pageCount, requested.start + MAX_PDF_PAGES_PER_CALL - 1),
-  };
+  const clamped = requested && (requested.start !== imageWindow.start || requested.end !== imageWindow.end);
+  if (extraction.images.length > 0) {
+    const shown = `${extraction.images.length} image${extraction.images.length === 1 ? "" : "s"} `
+      + `from pages ${imageWindow.start}-${imageWindow.end} in ${extraction.imagesDir}`;
+    parts.push(clamped ? `${shown} (requested ${requested.start}-${requested.end}; ${MAX_IMAGE_PAGES_PER_CALL} pages per call)` : shown);
+  } else {
+    parts.push("no images");
+  }
+  return `${parts.join(" · ")}]`;
 }
 
-/** The refusal that asks for a range. It carries the same two facts Claude
- *  Code's large-PDF reminder carries: the page count and the file size. */
-function wholeReadRefusal(filePath: string, pageCount: number): string {
+/** Appended to a provider's refusal: the two facts that make a window request
+ *  possible, the size and the page count. */
+function pageRangeHint(filePath: string, pageCount: number): string {
   const size = formatFileSize(fs.statSync(filePath).size);
-  return `it has ${pageCount} pages (${size}), and PDFs longer than ${WHOLE_PDF_PAGE_LIMIT} pages are read in page ranges. `
-    + `Pass the \`pages\` parameter, e.g. pages: "1-${WHOLE_PDF_PAGE_LIMIT}", or pages: "${WHOLE_PDF_PAGE_LIMIT + 1}-${Math.min(pageCount, WHOLE_PDF_PAGE_LIMIT + MAX_PDF_PAGES_PER_CALL)}". `
-    + `At most ${MAX_PDF_PAGES_PER_CALL} pages are read per call.`;
+  const example = `pages: "1-${Math.min(pageCount, MAX_IMAGE_PAGES_PER_CALL)}"`;
+  return `(the document has ${pageCount} ${pageCount === 1 ? "page" : "pages"}, ${size}; `
+    + `pass \`pages\` to read a window instead, e.g. ${example}).`;
+}
+
+export function formatFileSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
 export const __pdfCoreTest = {
   expandHome,
   isPdfFile,
+  supportsPdfDocument,
   mergeHeaders,
   parsePageRange,
   invalidPagesMessage,
-  readPdfInfo,
-  renderPageRange,
-  pdfHeader,
   formatFileSize,
   windowFor,
-  supportsPdfInput,
-  supportsPdfDocument,
+  localHeader,
+  pageRangeHint,
 };

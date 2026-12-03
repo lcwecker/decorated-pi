@@ -155,4 +155,65 @@ describe("LspProtocol", () => {
     // A late response for the cancelled id must not throw or resolve anything.
     emitMessage(proc, { jsonrpc: "2.0", id: 1, result: { ok: true } });
   });
+
+  it("asks again when the server answers ContentModified", async () => {
+    const protocol = new LspProtocol();
+    const spawned = protocol.spawn("ty", ["server"], {});
+    proc.emit("spawn");
+    await spawned;
+
+    const req = protocol.request("textDocument/definition", { textDocument: { uri: "file:///a.py" } }, 5000);
+    emitMessage(proc, { jsonrpc: "2.0", id: 1, error: { code: -32801, message: "content modified" } });
+
+    // The retry carries a fresh id: the first attempt was settled by the server.
+    await vi.waitFor(() => expect(proc.stdin.write).toHaveBeenCalledTimes(2));
+    emitMessage(proc, { jsonrpc: "2.0", id: 2, result: [{ uri: "file:///lib.py" }] });
+
+    await expect(req).resolves.toEqual([{ uri: "file:///lib.py" }]);
+  }, 10_000);
+
+  it("gives up after two retries", async () => {
+    const protocol = new LspProtocol();
+    const spawned = protocol.spawn("ty", ["server"], {});
+    proc.emit("spawn");
+    await spawned;
+
+    const req = protocol.request("textDocument/definition", {}, 5000);
+    const assertion = expect(req).rejects.toThrow(/LSP error -32801: content modified/);
+
+    for (let id = 1; id <= 3; id++) {
+      await vi.waitFor(() => expect(proc.stdin.write).toHaveBeenCalledTimes(id));
+      emitMessage(proc, { jsonrpc: "2.0", id, error: { code: -32801, message: "content modified" } });
+    }
+
+    await assertion;
+  }, 10_000);
+
+  it("surfaces a non-retryable error immediately", async () => {
+    const protocol = new LspProtocol();
+    const spawned = protocol.spawn("gopls", ["serve"], {});
+    proc.emit("spawn");
+    await spawned;
+
+    const req = protocol.request("textDocument/rename", {}, 5000);
+    emitMessage(proc, { jsonrpc: "2.0", id: 1, error: { code: -32601, message: "method not found" } });
+
+    await expect(req).rejects.toThrow(/LSP error -32601/);
+    expect(proc.stdin.write).toHaveBeenCalledTimes(1);
+  });
+
+  it("carries the child's stderr into the exit error", async () => {
+    const protocol = new LspProtocol();
+    const spawned = protocol.spawn("rust-analyzer", [], {});
+    proc.emit("spawn");
+    await spawned;
+
+    const req = protocol.request("textDocument/documentSymbol", {}, 5000);
+    proc.stderr.emit("data", Buffer.from("error: Unknown binary 'rust-analyzer' in official toolchain\n"));
+    proc.emit("close", 1);
+
+    await expect(req).rejects.toThrow(
+      /LSP server exited \(code 1\): error: Unknown binary 'rust-analyzer' in official toolchain/,
+    );
+  });
 });

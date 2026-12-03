@@ -154,7 +154,10 @@ export class UsageReportComponent extends Container {
       return;
     }
 
-    if (kb.matches(data, "tui.select.confirm") || kb.matches(data, "right" as any)) {
+    // The expand key is the confirm binding plus the right arrow: pi has no
+    // select-level left/right binding, so the arrows come from the editor
+    // cursor bindings that own those keys.
+    if (kb.matches(data, "tui.select.confirm") || kb.matches(data, "tui.editor.cursorRight")) {
       const m = this.report.byModel[this.selectedIndex];
       if (m) {
         if (this.expanded.has(m.model)) {
@@ -167,7 +170,7 @@ export class UsageReportComponent extends Container {
       return;
     }
 
-    if (kb.matches(data, "left" as any)) {
+    if (kb.matches(data, "tui.editor.cursorLeft")) {
       const m = this.report.byModel[this.selectedIndex];
       if (m && this.expanded.has(m.model)) {
         this.expanded.delete(m.model);

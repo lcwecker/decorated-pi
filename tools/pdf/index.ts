@@ -1,67 +1,73 @@
 /**
  * pdf tools — `read_pdf`, the model-callable entry point for PDF documents.
  *
- * This tool is the discoverable surface for pdf core: its schema declares the
- * `pages` window, and its description carries the rules Claude Code puts in its
- * own read tool description — a whole read stops at ten pages, a longer
- * document must be read in ranges, twenty pages per call. pi's `read` stays
- * pi's: its description and schema cannot be extended from an extension, and it
- * keeps returning raw bytes for a `.pdf` path, so the description here says so
- * and the guidelines repeat it.
+ * The tool decides between two reads (see core.ts): a model whose API carries a
+ * PDF document reads the whole file, and everything else is extracted locally
+ * with pdfjs — text layer plus page images written to disk, which the model then
+ * `read`s if it needs them. `pages` always asks for the local window, because a
+ * document request has no page range.
+ *
+ * pi's `read` stays pi's: its description and schema cannot be extended from an
+ * extension, and it keeps returning raw bytes for a `.pdf` path.
  */
 
 import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Model } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { getPdfModelKey, parseModelKey } from "../../settings.js";
+import { getPdfModelKey, parseModelKey, setPdfModelKey } from "../../settings.js";
 import { renderToolTextResult } from "../../utils/tool-output.js";
-import {
-  MAX_PDF_PAGES_PER_CALL,
-  PDF_INFO_BINARY,
-  PDF_RENDER_BINARY,
-  WHOLE_PDF_PAGE_LIMIT,
-  expandHome,
-  extractPdf,
-  isPdfFile,
-  pdfHeader,
-} from "./core.js";
+import { MAX_IMAGE_PAGES_PER_CALL } from "./extract.js";
+import { expandHome, extractPdf, isPdfFile, supportsPdfDocument } from "./core.js";
 
 const readPdfParams = Type.Object({
   path: Type.String({ description: "Path to the PDF file (relative or absolute)" }),
   pages: Type.Optional(
     Type.String({
       description:
-        `Page range to read, 1-indexed: "1-5", "3", or "10-20". At most ${MAX_PDF_PAGES_PER_CALL} pages per call. `
-        + `Omit it for a PDF of ${WHOLE_PDF_PAGE_LIMIT} pages or fewer; a longer PDF needs it.`,
+        `Page range to read, 1-indexed: "1-5", "3", or "10-20". At most ${MAX_IMAGE_PAGES_PER_CALL} pages of images per call. `
+        + `Omit it for the whole document; pass it to read a window, or to get another window's images.`,
     }),
   ),
 });
 
 const readPdfDescription =
   `Read a PDF file's contents. Use this for .pdf paths — \`read\` returns their raw bytes. `
-  + `A PDF of ${WHOLE_PDF_PAGE_LIMIT} pages or fewer is read whole. A longer PDF must be read in page `
-  + `ranges: pass \`pages\` (for example pages: "1-5"); reading such a file without \`pages\` fails. `
-  + `Pages are 1-indexed, at most ${MAX_PDF_PAGES_PER_CALL} pages are read per call, and the result states the `
-  + `document's total page count, so a long document is read in consecutive windows.`;
+  + `The text layer is read directly; images embedded in the document are written to disk and referenced as `
+  + `\`[image: /path (WxH)]\`, so \`read\` one when it matters. A model configured for PDFs reads the whole `
+  + `document instead. Pass \`pages\` (for example pages: "1-5") to read a window of a long document.`;
 
 /** The model a PDF read goes to: the one configured in /dp-model, else the
- *  session's active model — the rule image-vision follows. */
+ *  session's model — and only when that model's API can carry a PDF document.
+ *  A configured model that cannot is cleared, so the next read stops asking. */
 function resolveTargetModel(ctx: ExtensionContext): Model<any> | undefined {
   const pdfKey = getPdfModelKey();
-  if (!pdfKey) return ctx.model;
+  if (!pdfKey) {
+    return ctx.model && supportsPdfDocument(ctx.model) ? ctx.model : undefined;
+  }
 
   const parsed = parseModelKey(pdfKey);
-  if (!parsed) throw new Error(`Invalid PDF model key: '${pdfKey}'`);
-  const model = ctx.modelRegistry.find(parsed.provider, parsed.modelId);
-  if (!model) throw new Error(`Configured PDF model '${pdfKey}' not found in registry.`);
-  return model as Model<any>;
-}
+  if (!parsed) {
+    ctx.ui?.notify(`PDF model '${pdfKey}' is not a provider/model key; reading PDFs locally.`, "warning");
+    setPdfModelKey(null);
+    return undefined;
+  }
 
-/** The binaries a PDF read needs, for the dependency list in /dp-settings and
- *  the missing-dependency notice. Both come from poppler-utils. */
-export function listPdfBinaryNames(): string[] {
-  return [PDF_INFO_BINARY, PDF_RENDER_BINARY];
+  const model = ctx.modelRegistry.find(parsed.provider, parsed.modelId);
+  if (!model) {
+    // Not loaded in this session (provider offline, or a typo): read locally and
+    // keep the setting, so a provider that comes back later still works.
+    return undefined;
+  }
+  if (!supportsPdfDocument(model as Model<any>)) {
+    ctx.ui?.notify(
+      `PDF model '${pdfKey}' cannot carry a PDF document (its API has no file input); cleared it — reading PDFs locally.`,
+      "warning",
+    );
+    setPdfModelKey(null);
+    return undefined;
+  }
+  return model as Model<any>;
 }
 
 export function registerPdfReaderTools(pi: ExtensionAPI): void {
@@ -69,40 +75,46 @@ export function registerPdfReaderTools(pi: ExtensionAPI): void {
     name: "read_pdf",
     label: "read_pdf",
     description: readPdfDescription,
-    promptSnippet: "Read a PDF's text, or one page range of it",
-    promptGuidelines: [
-      "Use read_pdf for .pdf paths; read returns their raw bytes.",
-      "For a PDF longer than 10 pages, pass pages (e.g. pages: \"1-10\") — a whole read of it fails.",
-    ],
+    promptSnippet: "Read a PDF's text and images, or one page window of it",
     parameters: readPdfParams,
     renderResult: renderToolTextResult,
-    execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
+    execute: async (_toolCallId, params, signal, onUpdate, ctx) => {
       const filePath = params.path;
       const absPath = resolve(ctx.cwd, expandHome(filePath));
 
       try {
-        // A non-PDF path is refused here rather than handed to pdfinfo, whose
+        // A non-PDF path is refused here rather than handed to the parser, whose
         // failure says nothing about what the caller actually asked for.
         if (!isPdfFile(absPath)) {
           throw new Error("it is not a PDF document (no %PDF- header).");
         }
 
         const model = resolveTargetModel(ctx);
-        if (!model) {
-          throw new Error("no model is available to read it with; configure one with /dp-model.");
-        }
-
-        const { text, pageCount, range, requested } = await extractPdf(
+        const result = await extractPdf(
           model,
           absPath,
           ctx.modelRegistry,
           params.pages,
           signal,
+          // pi renders an update in the tool card as it arrives, so the page
+          // count, the extraction and the model call are visible while they run.
+          (message) => onUpdate?.({ content: [{ type: "text" as const, text: message }], details: {} }),
         );
-        const pages = range ? `${range.start}-${range.end}` : undefined;
+
+        // A text-only read has a nominal window but no images to name.
+        const pages = result.local && (result.local.requested || result.local.images.length > 0)
+          ? `${result.local.imageWindow.start}-${result.local.imageWindow.end}`
+          : undefined;
         return {
-          content: [{ type: "text" as const, text: `${pdfHeader(pageCount, range, requested)}\n\n${text}` }],
-          details: { pdfModel: `${model.provider}/${model.id}`, pageCount, ...(pages ? { pages } : {}) },
+          content: [{ type: "text" as const, text: result.text }],
+          details: {
+            pageCount: result.pageCount,
+            ...(result.pdfModel ? { pdfModel: result.pdfModel } : {}),
+            ...(pages ? { pages } : {}),
+            ...(result.local
+              ? { images: result.local.images.length, imagesDir: result.local.imagesDir, local: true }
+              : {}),
+          },
         };
       } catch (err) {
         if (signal?.aborted) throw err;

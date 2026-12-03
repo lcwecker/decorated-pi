@@ -64,7 +64,7 @@ decorated-pi/
   - **result** — every handler sees the original event, the last non-undefined return wins. `session_before_compact`.
   - **collect** — the array fields (`skillPaths`, `promptPaths`, `themePaths`) of every handler's result are concatenated. `resources_discover`, mirroring how pi core accumulates those paths across all extensions.
   - **boundary** — pi dispatches the event through `emitBoundary`: handlers accumulate `entries` and `continue`, and `continue: true` becomes one more provider request. `agent_before_settle` (Pi 0.87+), used by `hooks/compaction.ts` to resume a run an automatic compaction ended.
-- The system prompt is assembled by the `pi-docs` module (`hooks/pi-docs.ts`): it moves Pi's documentation block into the builtin skill body, then writes a pointer and the guidelines as `systemPromptOptions.sections` entries so Pi diffs sections instead of re-sending a rewritten prompt. It registers first so it runs before every other `before_agent_start` handler. Requires Pi 0.86+, where option mutations are rendered.
+- The system prompt is assembled by the `pi-docs` module (`hooks/pi-docs.ts`): it moves Pi's documentation block into the builtin skill body and replaces the prompt section that carried it with a one-line pointer (an empty section is ignored by Pi's merger, so the block would come back), then writes the guidelines as a `systemPromptOptions.sections` entry so Pi diffs sections instead of re-sending a rewritten prompt. It registers first so it runs before every other `before_agent_start` handler. Requires Pi 0.86+, where option mutations are rendered.
 
 ### `dp-settings`
 
@@ -92,7 +92,7 @@ When a single tool file grows past ~1000 lines because one algorithm is doing se
 3. If the command needs agent-loop state, derive it from a shared object it returns and register the resetting hook module with `sk.register(...)`.
 
 **New dependency**:
-1. Prefer a binary the host already has over a package. `resolveDependency(name)` in `settings.ts` resolves it (honouring a `/dp-settings` path override) and `utils/which.ts` does the lookup; the runtime dependencies stay at five small libraries.
+1. Prefer a binary the host already has over a package. `resolveDependency(name)` in `settings.ts` resolves it (honouring a `/dp-settings` path override) and `utils/which.ts` does the lookup. The exception is PDF parsing: `unpdf` (a bundled pdfjs) replaces three poppler binaries and is the one dependency that works on every platform, including Windows; its image encoder is `sharp` (native prebuild, one code path — no pure-JS fallback to keep in sync).
 2. A binary needs all three hooks up: `resolveDependency(name)` at the call site, the name in `listDependencyViewNames([...])` in `ui/module-settings.ts` — the row list *and* `summaryForDependencies()` — and `sk.declareMissing({ name, module, hint })` in `index.ts`. Export a `list<X>BinaryNames()` from the module that owns the binaries so all three read one list; without the UI entry a path override is reachable only by hand-editing `decorated-pi.json`.
 3. An npm package goes into `dependencies`. A lockfile whose `resolved` URLs name another registry needs the checked-in `.npmrc` (`allow-remote=all`), or npm 12 aborts `npm ci` with `EALLOWREMOTE` before installing anything.
 
@@ -107,6 +107,7 @@ Organization rules:
 - Tests mirror the source layout one-to-one: `extensions/<area>/<name>.ts` → `test/<name>.test.ts`.
 - All spec files live flat in `test/` (no nested folders). A tool that is a directory gets one spec per module, prefixed with the directory name: `tools/lsp/` → `test/lsp-*.test.ts`.
 - Sub-features of the same module may get their own file: `test/patch-modules.test.ts` pins the layering of `tools/patch/`, `test/dep-gate.test.ts` covers the dependency gate of `index.ts`.
+- Style is one indentation unit of two spaces (`.editorconfig`), and `test/source-style.test.ts` enforces it: no tabs, even indents, smallest non-zero indent 2. A file that drifts to a four-space unit fails that spec.
 - Every new feature or bug fix ships with a test — run `npm test` before considering the change done.
 - The suite must never read or write the developer's real `~/.pi/agent`:
   - `test/setup-agent-dir.ts` (vitest `setupFiles`) points `PI_CODING_AGENT_DIR` at a fresh temp directory per spec file. That also lets spec files run in parallel.

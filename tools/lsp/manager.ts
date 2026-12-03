@@ -19,7 +19,6 @@ interface FileState {
   workspaceRoot: string;
   rootUri: string;
   command: string;
-  installHint: string;
 }
 
 interface ResolvedState {
@@ -231,7 +230,7 @@ export class LspServerManager {
         // nothing wrong, the user just pressed ESC. Let it throw so the
         // tool layer can rethrow for pi's cancellation handling.
         if (isAbort(error, options.signal)) throw error;
-        const failure = toLspToolError(file, language, workspaceRoot, config.command, config.install_hint, error);
+        const failure = toLspToolError(file, language, workspaceRoot, config.command, error);
         this.#failures.set(key, failure);
         throw new LspToolError(failure);
       }
@@ -243,7 +242,7 @@ export class LspServerManager {
 
       const state: FileState = {
         client, language, workspaceRoot, rootUri,
-        command: config.command, installHint: config.install_hint,
+        command: config.command,
       };
       this.#clients.set(key, state);
       this.#failures.delete(key);
@@ -305,27 +304,26 @@ export interface LspToolErrorDetail {
   language?: string;
   workspace_root?: string;
   command?: string;
-  install_hint?: string;
   message: string;
   code?: string;
 }
 
 export function toLspToolError(
   file: string, language: string, workspaceRoot: string | undefined,
-  command: string, installHint: string | undefined, error: unknown,
+  command: string, error: unknown,
 ): LspToolErrorDetail {
   if (error instanceof LspToolError) return error.details;
   if (error instanceof LspClientStartError) {
     return {
       kind: "server_start_failed", file, language, workspace_root: workspaceRoot,
-      command, install_hint: installHint, code: error.code,
+      command, code: error.code,
       message: error.code === "ENOENT" ? `command "${command}" not found` : error.message,
     };
   }
   const err = error as Record<string, unknown> | undefined;
   return {
     kind: "tool_execution_failed", file, language, workspace_root: workspaceRoot,
-    command, install_hint: installHint,
+    command,
     message: error instanceof Error ? error.message : String(error),
     code: err?.code as string | undefined,
   };
@@ -341,6 +339,5 @@ export function formatToolError(details: LspToolErrorDetail): string {
   ];
   if (details.command) lines.push(`Command: ${details.command}`);
   if (details.workspace_root) lines.push(`Workspace: ${details.workspace_root}`);
-  if (details.install_hint) lines.push(`Hint: ${details.install_hint}`);
   return lines.join("\n");
 }

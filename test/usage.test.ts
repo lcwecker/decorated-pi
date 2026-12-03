@@ -14,7 +14,7 @@
  * still read "Enter".
  */
 
-import { afterEach, describe, it, expect } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager, TUI_KEYBINDINGS, setKeybindings, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { UsageReportComponent } from "../ui/usage.js";
@@ -443,5 +443,180 @@ describe("UsageReportComponent hint", () => {
     const rendered = renderReport(reportWith(["a/a"]));
     expect(rendered).toContain("space expand");
     expect(rendered).not.toContain("enter expand");
+  });
+});
+
+// ─── UsageReportComponent input ────────────────────────────────────────────
+//
+// The report is a live panel: q/Esc close it, r rebuilds it, ↑↓ move the model
+// cursor, Enter / → expand a row and ← collapses it. Each case drives
+// `handleInput` with the key the current bindings resolve to, so a changed
+// binding surfaces here as a failure instead of a panel that ignores a key.
+
+const ESC = "\x1b";
+const ENTER = "\r";
+const UP = "\x1b[A";
+const DOWN = "\x1b[B";
+const LEFT = "\x1b[D";
+const RIGHT = "\x1b[C";
+
+beforeEach(() => {
+  initTheme(undefined, false);
+  setKeybindings(new KeybindingsManager(TUI_KEYBINDINGS));
+});
+
+function entry(
+  model: string,
+  extra: Partial<{ input: number; output: number; reasoning: number; imageOutput: number }> = {},
+) {
+  return {
+    ts: Date.now(),
+    model,
+    sessionFile: "s",
+    input: 1,
+    output: 1,
+    cacheRead: 0,
+    cacheWrite: 0,
+    cost: 0,
+    ...extra,
+  };
+}
+
+function makePanel(
+  report: ReturnType<typeof aggregate>,
+  onRebuild?: () => Promise<ReturnType<typeof aggregate> | null>,
+) {
+  const done = vi.fn();
+  const component = new UsageReportComponent(plainTheme, report, () => {}, done, onRebuild);
+  /** Render and drop the escape sequences, so assertions read the visible text. */
+  const render = () => stripTerminalSequences(component.render(100).join("\n"));
+  return { component, done, render };
+}
+
+/** The one per-model row that carries the selection cursor. */
+function cursorRow(rendered: string): string | undefined {
+  return rendered.split("\n").find((line) => line.includes("→"));
+}
+
+describe("UsageReportComponent input", () => {
+  it("closes on q and on the cancel binding", () => {
+    for (const key of ["q", ESC]) {
+      const { component, done } = makePanel(reportWith(["acme/one"]));
+      component.handleInput(key);
+      expect(done).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("moves the cursor with ↑↓ and stops at both ends", () => {
+    const { component, render } = makePanel(reportWith(["acme/one", "acme/two"]));
+    expect(cursorRow(render())).toContain("acme/one");
+
+    component.handleInput(DOWN);
+    expect(cursorRow(render())).toContain("acme/two");
+
+    component.handleInput(DOWN); // last row: stays put
+    expect(cursorRow(render())).toContain("acme/two");
+
+    component.handleInput(UP);
+    expect(cursorRow(render())).toContain("acme/one");
+
+    component.handleInput(UP); // first row: stays put
+    expect(cursorRow(render())).toContain("acme/one");
+  });
+
+  it("expands a row with confirm and collapses it again", () => {
+    const { component, render } = makePanel(reportWith(["acme/one", "acme/two"]));
+    component.handleInput(DOWN);
+    component.handleInput(ENTER);
+
+    const expanded = render();
+    expect(expanded).toContain("enter collapse");
+    // The child table repeats the slice labels under the model row.
+    expect(expanded.match(/Session/g)?.length).toBe(2);
+
+    component.handleInput(ENTER);
+    expect(render()).toContain("enter expand");
+    expect(render().match(/Session/g)?.length).toBe(1);
+  });
+
+  it("expands with → and collapses with ←", () => {
+    const { component, render } = makePanel(reportWith(["acme/one"]));
+
+    component.handleInput(RIGHT);
+    expect(render()).toContain("enter collapse");
+
+    component.handleInput(LEFT);
+    expect(render()).toContain("enter expand");
+  });
+
+  it("leaves a collapsed row alone on ←", () => {
+    const { component, render } = makePanel(reportWith(["acme/one"]));
+    component.handleInput(LEFT);
+    expect(render()).toContain("enter expand");
+  });
+
+  it("scrolls the model window and says what is off-screen", () => {
+    const models = Array.from({ length: 8 }, (_, i) => `acme/m${i + 1}`);
+    const { component, render } = makePanel(reportWith(models));
+
+    expect(render()).toContain("2 more below");
+    expect(render()).not.toContain("more above");
+
+    for (let i = 0; i < 6; i++) component.handleInput(DOWN);
+    expect(render()).toContain("1 more above");
+    expect(render()).toContain("1 more below");
+
+    // Walking back up past the top of the window pulls the window with it.
+    for (let i = 0; i < 6; i++) component.handleInput(UP);
+    expect(render()).not.toContain("more above");
+    expect(cursorRow(render())).toContain("acme/m1");
+  });
+
+  it("rebuilds on r and adopts the new report", async () => {
+    const onRebuild = vi.fn(async () => reportWith(["acme/one", "acme/two"]));
+    const { component, render } = makePanel(reportWith(["acme/one"]), onRebuild);
+
+    component.handleInput("r");
+    expect(onRebuild).toHaveBeenCalledTimes(1);
+
+    await vi.waitFor(() => expect(render()).toContain("2 models"));
+    expect(render()).toContain("acme/two");
+  });
+
+  it("ignores r while a rebuild is running and keeps the report when it returns nothing", async () => {
+    let settle!: (value: ReturnType<typeof aggregate> | null) => void;
+    const onRebuild = vi.fn(
+      () => new Promise<ReturnType<typeof aggregate> | null>((resolve) => { settle = resolve; }),
+    );
+    const { component, render } = makePanel(reportWith(["acme/one"]), onRebuild);
+
+    component.handleInput("r");
+    component.handleInput("r");
+    expect(onRebuild).toHaveBeenCalledTimes(1);
+    expect(render()).toContain("Rebuilding stats");
+
+    settle(null);
+    await vi.waitFor(() => expect(render()).not.toContain("Rebuilding stats"));
+    expect(render()).toContain("acme/one");
+  });
+
+  it("renders the empty state when nothing was recorded", () => {
+    const { component, render } = makePanel(reportWith([]));
+    component.handleInput(DOWN); // no rows to move through
+
+    const rendered = render();
+    expect(rendered).toContain("No usage data recorded yet.");
+    expect(rendered).toContain("Start a session to begin tracking.");
+    expect(rendered).toContain("q close");
+    expect(rendered).not.toContain("expand");
+  });
+
+  it("spells out the reasoning and image split under the table", () => {
+    const report = aggregate([entry("acme/one", { output: 9000, reasoning: 5000, imageOutput: 2000 })]);
+    const { render } = makePanel(report);
+
+    expect(render()).toContain("Reasoning 5.0k");
+    expect(render()).toContain("Image 2.0k");
+    expect(render()).toContain("(both inside Output)");
   });
 });

@@ -11,6 +11,13 @@ const fsState = vi.hoisted(() => ({
   existsImpl: ((path: Parameters<typeof import("node:fs").existsSync>[0]) => false) as (path: Parameters<typeof import("node:fs").existsSync>[0]) => boolean,
 }));
 
+// PATH lookup is mocked: a developer machine with pyright or clangd installed
+// would otherwise change what the preference chain resolves to.
+const whichState = vi.hoisted(() => ({ impl: ((_name: string) => null) as (name: string) => string | null }));
+vi.mock("../utils/which.js", () => ({
+  which: (name: string) => whichState.impl(name),
+}));
+
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   fsState.actual = actual;
@@ -30,11 +37,21 @@ let tmpRoot: string;
 beforeEach(() => {
   tmpRoot = mkdtempSync(join(tmpdir(), "lsp-servers-"));
   fsState.existsImpl = fsState.actual?.existsSync ?? (() => false);
+  whichState.impl = () => null;
 });
+
+/** Pretend these commands are installed and on PATH. */
+function onPath(...names: string[]): void {
+  whichState.impl = (name) => (names.includes(name) ? `/opt/bin/${name}` : null);
+}
 
 afterEach(() => {
   rmSync(tmpRoot, { recursive: true, force: true });
 });
+
+function resolveRoot(path: string): string {
+  return fsState.actual ? fsState.actual.realpathSync(path) : path;
+}
 
 function writeFile(rel: string, content = ""): void {
   const full = join(tmpRoot, rel);
@@ -67,18 +84,48 @@ describe("detectLanguage", () => {
     expect(detectLanguage("foo.Py")).toBe("python");
   });
 
-  it("returns undefined for unknown extensions", async () => {
+  it("returns undefined for an unknown extension or an unknown name", async () => {
     const { detectLanguage } = await import("../tools/lsp/servers.js");
     expect(detectLanguage("foo.xyz")).toBeUndefined();
     expect(detectLanguage("foo")).toBeUndefined();
-    // JSON has no server: Biome serves none of the navigation tools.
-    expect(detectLanguage("foo.json")).toBeUndefined();
   });
 
-  it("languageIdForFile is an alias for detectLanguage", async () => {
-    const { languageIdForFile, detectLanguage } = await import("../tools/lsp/servers.js");
-    expect(languageIdForFile("foo.ts")).toBe(detectLanguage("foo.ts"));
+  it("recognizes a file by name when it has no extension", async () => {
+    const { detectLanguage } = await import("../tools/lsp/servers.js");
+    expect(detectLanguage("Dockerfile")).toBe("dockerfile");
+    expect(detectLanguage("Containerfile")).toBe("dockerfile");
+    expect(detectLanguage("Gemfile")).toBe("ruby");
+  });
+
+  it("recognizes an extensionless script by its shebang", async () => {
+    const { detectLanguage } = await import("../tools/lsp/servers.js");
+    const script = join(tmpRoot, "deploy");
+    writeFileSync(script, "#!/usr/bin/env bash\nset -euo pipefail\n");
+    expect(detectLanguage(script)).toBe("bash");
+
+    const python = join(tmpRoot, "tool");
+    writeFileSync(python, "#!/usr/bin/env python3.12\nprint(1)\n");
+    expect(detectLanguage(python)).toBe("python");
+
+    const absolute = join(tmpRoot, "run-sh");
+    writeFileSync(absolute, "#!/bin/sh\necho hi\n");
+    expect(detectLanguage(absolute)).toBe("bash");
+  });
+
+  it("does not read a file whose extension is known to have no server", async () => {
+    const { detectLanguage } = await import("../tools/lsp/servers.js");
+    const file = join(tmpRoot, "notes.txt");
+    writeFileSync(file, "#!/usr/bin/env python\n");
+    // The extension decides: .txt is not a script, whatever the first line says.
+    expect(detectLanguage(file)).toBeUndefined();
+  });
+
+  it("sends the LSP languageId, which is not always the map key", async () => {
+    const { languageIdForFile } = await import("../tools/lsp/servers.js");
+    expect(languageIdForFile("foo.ts")).toBe("typescript");
     expect(languageIdForFile("bar.py")).toBe("python");
+    // The key is "bash"; servers know the language as "shellscript".
+    expect(languageIdForFile("run.sh")).toBe("shellscript");
   });
 });
 
@@ -94,14 +141,22 @@ describe("listSupportedLanguages", () => {
     expect([...langs].sort()).toEqual(langs);
   });
 
-  it("excludes the bundled TypeScript server from configurable LSP binaries", async () => {
-    const { listLspBinaryNames } = await import("../tools/lsp/servers.js");
-    expect(listLspBinaryNames()).not.toContain("tsc");
-    expect(listLspBinaryNames()).toContain("gopls");
-  });
 });
 
 // ─── getServerConfig ──────────────────────────────────────────────────────
+
+describe("findWorkspaceRoot", () => {
+  it("ignores a Dockerfile in a subdirectory", async () => {
+    // A Dockerfile is not a project root: taking it would move the workspace of
+    // an unrelated TypeScript file out of its package.
+    writeFile("package.json", "{}");
+    writeFile("docker/Dockerfile", "FROM scratch");
+    writeFile("docker/src/a.ts", "x");
+
+    const { findWorkspaceRoot } = await import("../tools/lsp/servers.js");
+    expect(findWorkspaceRoot(join(tmpRoot, "docker/src/a.ts"), tmpRoot)).toBe(resolveRoot(tmpRoot));
+  });
+});
 
 describe("getServerConfig", () => {
   it("returns config for known languages", async () => {
@@ -111,7 +166,6 @@ describe("getServerConfig", () => {
     expect(ts!.command).toBe(process.execPath);
     expect(ts!.args[0]).toMatch(/typescript[/\\]bin[/\\]tsc$/);
     expect(ts!.args.slice(1)).toEqual(["--lsp", "--stdio"]);
-    expect(ts!.install_hint).toContain("bundled with decorated-pi");
     expect(ts!.is_project_local).toBe(false);
   });
 
@@ -132,11 +186,69 @@ describe("getServerConfig", () => {
     expect(ts!.is_project_local).toBe(false);
   });
 
-  it("has no server for JSON", async () => {
-    // Biome's lsp-proxy answers `Method not found` to documentSymbol,
-    // references and rename, so JSON was dropped rather than advertised.
+  it("serves JSON through the VS Code JSON server", async () => {
     const { getServerConfig } = await import("../tools/lsp/servers.js");
-    expect(getServerConfig("json", tmpRoot)).toBeUndefined();
+    const json = getServerConfig("json", tmpRoot);
+    expect(json?.command).toBe("vscode-json-language-server");
+    expect(json?.args).toEqual(["--stdio"]);
+  });
+
+  it("lets one server answer for several languages", async () => {
+    const { getServerConfig } = await import("../tools/lsp/servers.js");
+    expect(getServerConfig("c", tmpRoot)?.command).toBe("clangd");
+    expect(getServerConfig("cpp", tmpRoot)?.command).toBe("clangd");
+    expect(getServerConfig("css", tmpRoot)?.command).toBe("vscode-css-language-server");
+    expect(getServerConfig("scss", tmpRoot)?.command).toBe("vscode-css-language-server");
+    // The languageId stays per-language: `.scss` is scss, not css.
+    expect(getServerConfig("scss", tmpRoot)?.language).toBe("scss");
+  });
+
+  it("prefers a command found on PATH over the bare name", async () => {
+    onPath("clangd");
+    const { getServerConfig } = await import("../tools/lsp/servers.js");
+    expect(getServerConfig("c", tmpRoot)?.command).toBe("/opt/bin/clangd");
+  });
+});
+
+describe("python server preference", () => {
+  it("uses ty when it is installed", async () => {
+    onPath("ty", "basedpyright-langserver", "pyright-langserver");
+    const { getServerConfig } = await import("../tools/lsp/servers.js");
+    const config = getServerConfig("python", tmpRoot);
+    expect(config?.command).toBe("/opt/bin/ty");
+    expect(config?.args).toEqual(["server"]);
+    expect(config?.language).toBe("python");
+  });
+
+  it("falls back to basedpyright", async () => {
+    onPath("basedpyright-langserver", "pyright-langserver");
+    const { getServerConfig } = await import("../tools/lsp/servers.js");
+    const config = getServerConfig("python", tmpRoot);
+    expect(config?.command).toBe("/opt/bin/basedpyright-langserver");
+    expect(config?.args).toEqual(["--stdio"]);
+  });
+
+  it("falls back to pyright", async () => {
+    onPath("pyright-langserver");
+    const { getServerConfig } = await import("../tools/lsp/servers.js");
+    expect(getServerConfig("python", tmpRoot)?.command).toBe("/opt/bin/pyright-langserver");
+  });
+
+  it("names the preferred candidate when none is installed", async () => {
+    const { getServerConfig } = await import("../tools/lsp/servers.js");
+    // The spawn then fails with `command "ty" not found` — that is the whole
+    // report: this pack does not tell anyone how to install it.
+    expect(getServerConfig("python", tmpRoot)?.command).toBe("ty");
+  });
+
+  it("keeps a project-local server ahead of PATH", async () => {
+    onPath("pyright-langserver");
+    mkdirSync(join(tmpRoot, "node_modules", ".bin"), { recursive: true });
+    writeFileSync(join(tmpRoot, "node_modules", ".bin", "basedpyright-langserver"), "");
+    const { getServerConfig } = await import("../tools/lsp/servers.js");
+    const config = getServerConfig("python", tmpRoot);
+    expect(config?.command).toBe(join(tmpRoot, "node_modules", ".bin", "basedpyright-langserver"));
+    expect(config?.is_project_local).toBe(true);
   });
 });
 
@@ -232,39 +344,5 @@ describe("findWorkspaceRoot", () => {
     const { findWorkspaceRoot } = await import("../tools/lsp/servers.js");
     const root = findWorkspaceRoot(join(tmpRoot, "a.txt"), join(tmpRoot, "fallback-root"));
     expect(root).toBe(join(tmpRoot, "fallback-root"));
-  });
-});
-
-// ─── collectLspDependencyStatuses ─────────────────────────────────────────
-
-describe("collectLspDependencyStatuses", () => {
-  it("returns one status per unique server command", async () => {
-    const { collectLspDependencyStatuses } = await import("../tools/lsp/servers.js");
-    const statuses = collectLspDependencyStatuses(tmpRoot);
-    expect(statuses.length).toBeGreaterThan(0);
-    const commands = statuses.map((s) => s.label);
-    expect(commands).not.toContain("tsc");
-    // clangd is used by both c and cpp — should be deduped
-    const clangdCount = commands.filter((c) => c === "clangd").length;
-    expect(clangdCount).toBe(1);
-  });
-
-  it("each status has module, label, state, and detail", async () => {
-    const { collectLspDependencyStatuses } = await import("../tools/lsp/servers.js");
-    const statuses = collectLspDependencyStatuses(tmpRoot);
-    for (const s of statuses) {
-      expect(s.module).toBe("lsp");
-      expect(typeof s.label).toBe("string");
-      expect(["ok", "missing"]).toContain(s.state);
-      expect(typeof s.detail).toBe("string");
-    }
-  });
-
-  it("reports missing for non-installed commands (most CI environments)", async () => {
-    const { collectLspDependencyStatuses } = await import("../tools/lsp/servers.js");
-    const statuses = collectLspDependencyStatuses(tmpRoot);
-    // Most language servers are unlikely to be in a test environment
-    const missing = statuses.filter((s) => s.state === "missing");
-    expect(missing.length).toBeGreaterThan(0);
   });
 });

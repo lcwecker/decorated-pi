@@ -2321,6 +2321,16 @@ describe("patch tool description", () => {
     expect(guidelines.some((g) => /read the file with the read tool before patching/i.test(g))).toBe(true);
   });
 
+  it("names patch as the only way to edit an existing file", () => {
+    const guidelines: string[] = getPatchDefinition().promptGuidelines;
+    const rule = guidelines.find((g) => /only way to edit an existing file/i.test(g));
+    expect(rule).toBeDefined();
+    // The alternatives it rules out, spelled out so the model does not reach for them.
+    expect(rule).toMatch(/bash/);
+    expect(rule).toMatch(/python/);
+    expect(rule).toMatch(/write/);
+  });
+
   it("marks old_str and new_str required in every edit", () => {
     const parameters = getPatchDefinition().parameters as any;
     expect(parameters.required).toEqual(["path", "edits"]);

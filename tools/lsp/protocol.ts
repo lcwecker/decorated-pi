@@ -26,6 +26,12 @@ export interface JsonRpcNotification {
   params?: unknown;
 }
 
+/** JSON-RPC codes a server uses to say "ask again": the client's view of the
+ *  document changed while it was working. `ty` answers a cold-start definition
+ *  request with ContentModified before its analysis settles. */
+const RETRYABLE_CODES = new Set([-32801 /* ContentModified */, -32802 /* ServerCancelled */]);
+const MAX_REQUEST_RETRIES = 2;
+
 export class LspProtocolError extends Error {
   // Declared and assigned explicitly: parameter properties are rejected by
   // Node's strip-only TypeScript mode, which is what pi may load extensions
@@ -51,6 +57,8 @@ export class LspProtocol {
   #nextId = 1;
   #pending = new Map<number, PendingRequest>();
   #stopped = false;
+  /** Last 2 KB the server wrote to stderr, for the exit error. */
+  #stderr = "";
 
   get process(): ChildProcess | null {
     return this.#proc;
@@ -82,15 +90,21 @@ export class LspProtocol {
 
       proc.on("close", (code) => {
         if (!this.#stopped) {
+          const detail = this.#stderrDetail();
           for (const p of this.#pending.values()) {
             clearTimeout(p.timer);
-            p.reject(new Error(`LSP server exited (code ${code})`));
+            p.reject(new Error(`LSP server exited (code ${code})${detail}`));
           }
           this.#pending.clear();
         }
       });
 
-      proc.stderr?.on("data", () => {}); // discard
+      // A server that dies on startup says why on stderr (rustup's "Unknown
+      // binary 'rust-analyzer' in official toolchain"). Keep the tail so the
+      // exit error carries it instead of only the exit code.
+      proc.stderr?.on("data", (chunk: Buffer) => {
+        this.#stderr = (this.#stderr + chunk.toString("utf8")).slice(-2048);
+      });
 
       proc.stdout?.on("data", (chunk: Buffer) => {
         this.#buffer = Buffer.concat([this.#buffer, chunk]);
@@ -99,8 +113,31 @@ export class LspProtocol {
     });
   }
 
+  /** Send a request, retrying the two codes a server uses to mean "ask again".
+   *
+   *  A server that has not finished indexing answers ContentModified; treating
+   *  that as a failure turns a cold start into a spurious tool error, so the
+   *  same request goes out again after a short pause. Anything else — a real
+   *  error, an abort — is surfaced immediately. */
+  async request(method: string, params: unknown, timeoutMs = 30_000, signal?: AbortSignal): Promise<unknown> {
+    // One budget for every attempt: `timeout_ms` is documented as the overall
+    // wait, so a retrying server must not multiply it.
+    const deadline = Date.now() + timeoutMs;
+    for (let attempt = 0; ; attempt++) {
+      const remaining = deadline - Date.now();
+      try {
+        if (remaining <= 0) throw new Error(`LSP request "${method}" timed out after ${timeoutMs}ms`);
+        return await this.#requestOnce(method, params, remaining, signal);
+      } catch (error) {
+        const retryable = error instanceof LspProtocolError && RETRYABLE_CODES.has(error.code);
+        if (!retryable || attempt >= MAX_REQUEST_RETRIES || signal?.aborted) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 100 * (attempt + 1)));
+      }
+    }
+  }
+
   /** Send a request and wait for response. Aborting rejects and notifies $/cancelRequest. */
-  request(method: string, params: unknown, timeoutMs = 30_000, signal?: AbortSignal): Promise<unknown> {
+  #requestOnce(method: string, params: unknown, timeoutMs = 30_000, signal?: AbortSignal): Promise<unknown> {
     if (signal?.aborted) {
       return Promise.reject(signal.reason instanceof Error ? signal.reason : new DOMException("This operation was aborted", "AbortError"));
     }
@@ -192,6 +229,17 @@ export class LspProtocol {
     const body = Buffer.from(JSON.stringify(message), "utf8");
     const header = Buffer.from(`Content-Length: ${body.length}\r\n\r\n`, "ascii");
     this.#proc.stdin.write(Buffer.concat([header, body]));
+  }
+
+  /** The last non-empty stderr line, as a `: detail` suffix. */
+  #stderrDetail(): string {
+    const line = this.#stderr
+      .split("\n")
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+      .pop();
+    if (!line) return "";
+    return `: ${line.length > 240 ? `${line.slice(0, 240)}…` : line}`;
   }
 
   #drain(): void {

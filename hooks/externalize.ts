@@ -18,8 +18,8 @@ import { randomBytes } from "node:crypto";
 import type { Module } from "./skeleton.js";
 
 export const TOOL_OUTPUT_TEMP_DIR = path.join(
-    os.tmpdir(),
-    "decorated-pi-results",
+  os.tmpdir(),
+  "decorated-pi-results",
 );
 export const OUTPUT_EXTERNALIZE_THRESHOLD = 30_000;
 
@@ -27,25 +27,25 @@ export const OUTPUT_EXTERNALIZE_THRESHOLD = 30_000;
  *  Returns the file path, or undefined on failure (e.g., /tmp full).
  *  Exported so other modules can write to the same location. */
 export function writeOutputToTemp(
-    toolName: string,
-    toolCallId: string,
-    content: string,
+  toolName: string,
+  toolCallId: string,
+  content: string,
 ): string | undefined {
-    try {
-        if (!fs.existsSync(TOOL_OUTPUT_TEMP_DIR))
-            fs.mkdirSync(TOOL_OUTPUT_TEMP_DIR, { recursive: true });
-        const id = toolCallId
-            ? toolCallId.slice(0, 12)
-            : randomBytes(8).toString("hex");
-        const filePath = path.join(
-            TOOL_OUTPUT_TEMP_DIR,
-            `${toolName}-${id}.txt`,
-        );
-        fs.writeFileSync(filePath, content, "utf-8");
-        return filePath;
-    } catch {
-        return undefined;
-    }
+  try {
+    if (!fs.existsSync(TOOL_OUTPUT_TEMP_DIR))
+      fs.mkdirSync(TOOL_OUTPUT_TEMP_DIR, { recursive: true });
+    const id = toolCallId
+      ? toolCallId.slice(0, 12)
+      : randomBytes(8).toString("hex");
+    const filePath = path.join(
+      TOOL_OUTPUT_TEMP_DIR,
+      `${toolName}-${id}.txt`,
+    );
+    fs.writeFileSync(filePath, content, "utf-8");
+    return filePath;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -59,31 +59,31 @@ export const PI_SPILLED_TOOLS = new Set(["bash"]);
 /** Externalize a tool_result event if content is above the threshold.
  *  Returns the modified event, or undefined to leave the original untouched. */
 export function maybeExternalizeToolResult(event: any): any | undefined {
-    if (PI_SPILLED_TOOLS.has(event.toolName)) return undefined;
-    if (!Array.isArray(event.content) || event.content.length === 0)
-        return undefined;
-    const [first, ...rest] = event.content;
-    if (!first || first.type !== "text" || typeof first.text !== "string")
-        return undefined;
-    const text = first.text;
-    if (text.length <= OUTPUT_EXTERNALIZE_THRESHOLD) return undefined;
+  if (PI_SPILLED_TOOLS.has(event.toolName)) return undefined;
+  if (!Array.isArray(event.content) || event.content.length === 0)
+    return undefined;
+  const [first, ...rest] = event.content;
+  if (!first || first.type !== "text" || typeof first.text !== "string")
+    return undefined;
+  const text = first.text;
+  if (text.length <= OUTPUT_EXTERNALIZE_THRESHOLD) return undefined;
 
-    const filePath = writeOutputToTemp(event.toolName, event.toolCallId, text);
-    if (!filePath) return undefined;
+  const filePath = writeOutputToTemp(event.toolName, event.toolCallId, text);
+  if (!filePath) return undefined;
 
-    // Replace the oversized part in place and keep the remaining ones: a mixed
-    // result (long text plus an image, or a second text part) must not lose the
-    // parts the model still needs.
-    return {
-        ...event,
-        content: [
-            {
-                type: "text" as const,
-                text: `[Output too long, saved to ${filePath}.]`,
-            },
-            ...rest,
-        ],
-    };
+  // Replace the oversized part in place and keep the remaining ones: a mixed
+  // result (long text plus an image, or a second text part) must not lose the
+  // parts the model still needs.
+  return {
+    ...event,
+    content: [
+      {
+        type: "text" as const,
+        text: `[Output too long, saved to ${filePath}.]`,
+      },
+      ...rest,
+    ],
+  };
 }
 
 /** Delete output files left over from earlier days. The directory is a scratch
@@ -91,47 +91,47 @@ export function maybeExternalizeToolResult(event: any): any | undefined {
  *  while never deleting a file a live session might still cite. Best-effort:
  *  a missing directory is a no-op. Returns how many files were removed. */
 export function pruneOldOutputs(now: Date = new Date()): number {
-    let entries: string[];
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(TOOL_OUTPUT_TEMP_DIR);
+  } catch {
+    return 0;
+  }
+  const startOfToday = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate(),
+  ).getTime();
+  let removed = 0;
+  for (const entry of entries) {
+    const filePath = path.join(TOOL_OUTPUT_TEMP_DIR, entry);
     try {
-        entries = fs.readdirSync(TOOL_OUTPUT_TEMP_DIR);
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile()) continue;
+      if (stat.mtimeMs >= startOfToday) continue;
+      fs.unlinkSync(filePath);
+      removed++;
     } catch {
-        return 0;
+      // Entry raced away or is unreadable — nothing to prune.
     }
-    const startOfToday = new Date(
-        now.getFullYear(),
-        now.getMonth(),
-        now.getDate(),
-    ).getTime();
-    let removed = 0;
-    for (const entry of entries) {
-        const filePath = path.join(TOOL_OUTPUT_TEMP_DIR, entry);
-        try {
-            const stat = fs.statSync(filePath);
-            if (!stat.isFile()) continue;
-            if (stat.mtimeMs >= startOfToday) continue;
-            fs.unlinkSync(filePath);
-            removed++;
-        } catch {
-            // Entry raced away or is unreadable — nothing to prune.
-        }
-    }
-    return removed;
+  }
+  return removed;
 }
 
 export const externalizeModule: Module = {
-    name: "externalize",
-    hooks: {
-        // session_start (startup / resume / reload): drop earlier days' spills.
-        // A readdir of a small directory is cheap enough to run every session.
-        session_start: [
-            () => {
-                pruneOldOutputs();
-            },
-        ],
-        tool_result: [
-            (event) => {
-                return maybeExternalizeToolResult(event);
-            },
-        ],
-    },
+  name: "externalize",
+  hooks: {
+    // session_start (startup / resume / reload): drop earlier days' spills.
+    // A readdir of a small directory is cheap enough to run every session.
+    session_start: [
+      () => {
+        pruneOldOutputs();
+      },
+    ],
+    tool_result: [
+      (event) => {
+        return maybeExternalizeToolResult(event);
+      },
+    ],
+  },
 };

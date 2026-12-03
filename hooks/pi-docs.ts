@@ -6,8 +6,8 @@
  *     our frontmatter, so this session's skill scan picks up the entry.
  *  2. `before_agent_start` (content layer) — write the body with the exact
  *     "Pi documentation" block Pi rendered for the CURRENT install, replace
- *     Pi's docs section with a short pointer into that skill, and add the
- *     decorated-pi guidelines as their own prompt section.
+ *     Pi's docs section (the skill's own description is the reminder), and add
+ *     the decorated-pi guidelines as their own prompt section.
  *
  * Both prompt changes are structured sections (`systemPromptOptions.sections`)
  * rather than a rewritten prompt string: Pi diffs the sections against what the
@@ -47,8 +47,13 @@ export const GUIDELINES_MARKER = "## Decorated Pi Guidance";
 
 /** Stand-in for Pi's documentation block; the full text is the pi-docs skill
  *  body, loaded on demand. */
-export const PI_DOCS_POINTER =
-  "Full Pi documentation (README, docs/, examples/) is in the `pi-docs` skill — read it when the user asks about pi itself, its SDK, extensions, themes, skills, or TUI.";
+/** Pi's own docs block (≈350 tokens of file paths) is replaced with this line.
+ *
+ *  It cannot be removed outright: Pi merges an extension's sections with
+ *  `content && (promptSections[name] = content)`, so an empty string is ignored
+ *  and the built-in block survives. A minimal non-empty pointer is the cheapest
+ *  override; the paths live in the `pi-docs` skill body, loaded on demand. */
+export const PI_DOCS_POINTER = "For pi itself (its SDK, extensions, themes, skills or TUI), read the `pi-docs` skill.";
 
 /** Placeholder body used until the first agent turn replaces it with the
  *  real rendered block. It is never visible to the model: before_agent_start
@@ -97,8 +102,7 @@ export function stripPiDocsBlock(prompt: string): {
   return { prompt: out.join("\n"), block };
 }
 
-/** Replace Pi's docs block with the pointer and add the guidelines as their
- *  own section. Mutating `systemPromptOptions` (instead of returning a rewritten
+/** Blank Pi's docs block and add the guidelines as their own section. Mutating `systemPromptOptions` (instead of returning a rewritten
  *  `systemPrompt`) is what keeps the transcript's structured sections intact:
  *  Pi diffs them and patches only what changed, so the rest of the prompt keeps
  *  its cached prefix. Requires Pi 0.86+, where option mutations are rendered. */
@@ -109,8 +113,9 @@ export function applyStructuredPrompt(
   },
   guidelines: string,
 ): void {
-  // A custom prompt replaces the default prefix, docs block included; adding a
-  // docs section there would document a surface the user opted out of.
+  // A custom prompt replaces the default prefix, docs block included. The empty
+  // string is deliberate: it keeps Pi's own block out of the prompt, and the
+  // renderer drops empty sections.
   if (!options.customPrompt) {
     options.sections[PI_DOCS_SECTION] = PI_DOCS_POINTER;
   }

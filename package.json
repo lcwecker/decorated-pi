@@ -27,8 +27,10 @@
         "chardet": "^2.2.0",
         "htmlparser2": "^8.0.2",
         "iconv-lite": "^0.7.2",
+        "sharp": "^0.35.6",
         "turndown": "^7.2.4",
-        "typescript": "^7.0.2"
+        "typescript": "^7.0.2",
+        "unpdf": "^2.2.3"
     },
     "peerDependencies": {
         "@earendil-works/pi-agent-core": ">=0.99.0",

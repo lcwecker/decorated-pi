@@ -7,11 +7,18 @@ import { DynamicBorder, keyHint, rawKeyHint, type Theme } from "@earendil-works/
 import { Container, fuzzyFilter, getKeybindings, Input, Spacer, Text, type TUI } from "@earendil-works/pi-tui";
 import type { Model } from "@earendil-works/pi-ai";
 import { getImageModelKey, getPdfModelKey, getCompactModelKey, setImageModelKey, setPdfModelKey, setCompactModelKey, getCodeReviewModelKey, setCodeReviewModelKey, formatModelKey, parseModelKey } from "../settings.js";
+import { supportsPdfDocument } from "../tools/pdf/core.js";
 
 const TAB_IMAGE = 0;
 const TAB_PDF = 1;
 const TAB_COMPACT = 2;
 const TAB_REVIEW = 3;
+
+/** Whether a model declares image input — the requirement for the image tab. */
+function hasImageInput(model: Model<any>): boolean {
+  const input = (model as { input?: unknown }).input;
+  return Array.isArray(input) && input.includes("image");
+}
 
 export class ModelPickerComponent extends Container {
   private searchInput: Input;
@@ -27,6 +34,8 @@ export class ModelPickerComponent extends Container {
   private allItems: { label: string; desc: string; model: Model<any> | null; modelName?: string }[] = [];
   private filtered: typeof this.allItems = [];
   private selectedIndex = 0;
+  /** Models the active tab's work cannot be handed to, hidden from the list. */
+  private hiddenCount = 0;
   private tabTitle = new Text("", 1, 0);
   private subtitleText: Text;
   private listContainer: Container;
@@ -89,11 +98,23 @@ export class ModelPickerComponent extends Container {
     return "review";
   }
 
+  /** Whether the active tab's work can be handed to this model. The clear row
+   *  always stays (it unsets the tab), and the compact / review tabs keep every
+   *  model because any model can summarize or review. */
+  private tabAccepts(model: Model<any> | null): boolean {
+    if (model === null) return true;
+    if (this.activeTab === TAB_PDF) return supportsPdfDocument(model);
+    if (this.activeTab === TAB_IMAGE) return hasImageInput(model);
+    return true;
+  }
+
   private switchTab(tab: number) {
     this.activeTab = tab;
     const key = this.currentKey();
     const [clearItem, ...rest] = this.allItems;
-    const items = rest.map(it => {
+    const capable = rest.filter((item) => this.tabAccepts(item.model));
+    this.hiddenCount = rest.length - capable.length;
+    const items = capable.map(it => {
       const isCurrent = it.model && formatModelKey(it.model) === key;
       return { ...it, desc: `${it.desc}${isCurrent ? " ✓" : ""}` };
     });
@@ -122,7 +143,12 @@ export class ModelPickerComponent extends Container {
     const rl = this.activeTab === TAB_REVIEW ? t.bold("Review") : t.fg("dim", "Review");
     this.tabTitle.setText(`${im} ${il}  |  ${pd} ${pl}  |  ${cm} ${cl}  |  ${rv} ${rl}`);
     const key = this.currentKey();
-    this.subtitleText.setText(key ? t.fg("warning", `Current ${this.currentKind()} model: ${key}`) : t.fg("warning", `No ${this.currentKind()} model set`));
+    const subtitle = key ? `Current ${this.currentKind()} model: ${key}` : `No ${this.currentKind()} model set`;
+    // Never hide a model silently: the count says the list is filtered and why.
+    const hidden = this.hiddenCount === 0
+      ? ""
+      : `  ·  ${this.hiddenCount} hidden (no ${this.activeTab === TAB_PDF ? "PDF" : "image"} input)`;
+    this.subtitleText.setText(t.fg("warning", subtitle) + t.fg("dim", hidden));
   }
 
   handleInput(keyData: string) {

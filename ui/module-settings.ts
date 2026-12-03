@@ -9,9 +9,8 @@
 import { keyText, type Theme as PiTheme, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { Container, SettingsList, type TUI, type SettingsListTheme, type SettingItem, type Component } from "@earendil-works/pi-tui";
 import { getAllModuleSettings, setModuleEnabled, isModuleEnabled, type ModuleSettings, getDependencyPath, setDependencyPath, isDontBother, setDontBother, getDependencyView, listDependencyViewNames } from "../settings.js";
-import { listLspBinaryNames } from "../tools/lsp/servers.js";
 import { listMcpBinaryNames } from "../tools/mcp.js";
-import { listPdfBinaryNames } from "../tools/pdf/index.js";
+import { listWakatimeBinaryNames } from "../hooks/wakatime.js";
 
 type ModuleName =
   | "patchOverrideEdit"
@@ -244,6 +243,16 @@ class DependencyBinarySubmenu extends Container {
   }
 }
 
+/** Every binary the pack resolves, one entry per module that owns binaries.
+ *  The dependency rows and their summary both read this list, so a new
+ *  dependency shows up in both places after one edit. */
+function listKnownBinaryNames(): string[] {
+  return [
+    ...listWakatimeBinaryNames(),
+    ...listMcpBinaryNames(),
+  ];
+}
+
 class DependenciesSubmenu extends Container {
   private list: SettingsList;
   private binaryNames: string[];
@@ -251,12 +260,7 @@ class DependenciesSubmenu extends Container {
   constructor(theme: PiTheme, ui: ExtensionUIContext, done: (summary?: string) => void) {
     super();
     // Builtins we know about plus entries already present in config/shadow.
-    this.binaryNames = listDependencyViewNames([
-      "wakatime-cli",
-      ...listLspBinaryNames(),
-      ...listMcpBinaryNames(),
-      ...listPdfBinaryNames(),
-    ]);
+    this.binaryNames = listDependencyViewNames(listKnownBinaryNames());
 
     const items: SettingItem[] = this.binaryNames.map((name) => ({
       id: name,
@@ -306,7 +310,7 @@ export class ModuleSettingsComponent extends Container {
     categoryItems.splice(1, 0, {
       id: "dependencies",
       label: "Dependencies",
-      description: "Override binary paths (wakatime-cli, LSP/MCP servers)",
+      description: "Override binary paths (wakatime-cli, codegraph)",
       currentValue: summaryForDependencies(),
       submenu: (_currentValue, done) => new DependenciesSubmenu(theme, ui, done),
     });
@@ -333,13 +337,8 @@ export class ModuleSettingsComponent extends Container {
 
 /** Count how many binaries have an explicit override. */
 function summaryForDependencies(): string {
-  // Builtins we know about: wakatime-cli, LSP servers, MCP servers, poppler.
-  const known = listDependencyViewNames([
-    "wakatime-cli",
-    ...listLspBinaryNames(),
-    ...listMcpBinaryNames(),
-    ...listPdfBinaryNames(),
-  ]);
+  // Builtins we know about: one per module that owns binaries.
+  const known = listDependencyViewNames(listKnownBinaryNames());
   const overridden = known.filter((n) => getDependencyPath(n) !== null).length;
   const silenced = known.filter((n) => isDontBother(n)).length;
   const parts: string[] = [];

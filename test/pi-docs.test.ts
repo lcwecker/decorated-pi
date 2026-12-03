@@ -276,7 +276,11 @@ describe("createPiDocsModule", () => {
     // Nothing is returned: the prompt changes through the options, so Pi can
     // diff the sections instead of re-sending a rewritten prompt.
     expect(result).toBeUndefined();
+    // A minimal pointer replaces Pi's block: an empty string would be ignored
+    // by the renderer, which keeps Pi's own block on `content &&`.
     expect(options.sections[PI_DOCS_SECTION]).toBe(PI_DOCS_POINTER);
+    expect(PI_DOCS_POINTER.length).toBeGreaterThan(0);
+    expect(PI_DOCS_POINTER.length).toBeLessThan(200);
     expect(options.sections[GUIDANCE_SECTION]).toContain("## Decorated Pi Guidance");
 
     // The stripped block becomes the skill body.

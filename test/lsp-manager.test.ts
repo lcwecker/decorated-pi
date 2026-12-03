@@ -9,7 +9,6 @@ const state = vi.hoisted(() => ({
     language: "typescript",
     command: process.execPath,
     args: ["/bundled/typescript/bin/tsc", "--lsp", "--stdio"],
-    install_hint: "bundled TypeScript 7 LSP",
   })),
   languageIdForFileMock: vi.fn(() => "typescript"),
   filePathToUriMock: vi.fn((p: string) => `file://${p}`),
@@ -51,7 +50,7 @@ vi.mock("../tools/lsp/client.js", () => {
   };
 });
 
-import { LspServerManager } from "../tools/lsp/manager.js";
+import { LspServerManager, formatToolError } from "../tools/lsp/manager.js";
 
 describe("LspServerManager", () => {
   beforeEach(() => {
@@ -113,5 +112,28 @@ describe("LspServerManager", () => {
     state.startImpl = () => Promise.resolve();
     const retry = await manager.resolveFileState("src/app.ts", { timeoutMs: 30_000 });
     expect(retry.ok).toBe(true);
+  });
+});
+
+describe("a missing language server", () => {
+  it("says which server is missing and how to install it", () => {
+    // This message is the only place a missing server is reported now: there is
+    // no dependency row and no session-start notice for language servers.
+    const text = formatToolError({
+      kind: "server_start_failed",
+      file: "/w/main.go",
+      language: "go",
+      workspace_root: "/w",
+      command: "gopls",
+      code: "ENOENT",
+      message: 'command "gopls" not found',
+    });
+
+    expect(text).toContain("go LSP unavailable for /w/main.go");
+    expect(text).toContain('command "gopls" not found');
+    expect(text).toContain("Command: gopls");
+    // The report is what failed. Installing it is the caller's problem.
+    expect(text).not.toContain("Hint:");
+    expect(text).not.toContain("install");
   });
 });

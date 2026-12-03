@@ -16,6 +16,7 @@ import type { Module, Skeleton } from "./skeleton.js";
 const MACHINE_NAME = os.hostname();
 const PACKAGE_VERSION = readPackageVersion();
 
+const WAKATIME_BINARY = "wakatime-cli";
 const WAKATIME_CFG = path.join(os.homedir(), ".wakatime.cfg");
 const KEEPALIVE_MS = 90 * 1000;
 const IDLE_TIMEOUT_MS = 2 * 60 * 1000;
@@ -127,12 +128,18 @@ export function buildPluginString(version = PACKAGE_VERSION): string {
   return `pi/${version} pi/${version}`;
 }
 
+/** Binaries this module looks up. /dp-settings lists the dependencies from
+ *  the owning module's export, so the row list and the summary stay one list. */
+export function listWakatimeBinaryNames(): string[] {
+  return [WAKATIME_BINARY];
+}
+
 export function wakatimeDependencyExtendPath(): string[] {
   return [path.join(os.homedir(), ".wakatime")];
 }
 
 function findWakatimeCliOnPath(): string | null {
-  return resolveDependency("wakatime-cli", { extendPath: wakatimeDependencyExtendPath() });
+  return resolveDependency(WAKATIME_BINARY, { extendPath: wakatimeDependencyExtendPath() });
 }
 
 export function findWakatimeCli(options: {
@@ -297,7 +304,7 @@ export function setupWakatime(sk: Skeleton): void {
   const cliPath = findWakatimeCli();
   if (!cliPath) {
     sk.declareMissing({
-      name: "wakatime-cli",
+      name: WAKATIME_BINARY,
       module: "wakatime",
       hint: "Install wakatime-cli to track coding activity.",
     });
