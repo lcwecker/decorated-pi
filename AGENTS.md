@@ -145,6 +145,8 @@ Publishing is a CI pipeline: `.github/workflows/release.yml` creates the tag and
 **A folded tool result keeps its key hint.** …"
    ```
 
+   Write the body as one line per paragraph, however long: GitHub renders a single newline in a release body as a line break, so a body wrapped at 80 columns publishes every paragraph chopped mid-sentence.
+
 4. Push to `main`, then watch with `gh run watch` or the Actions tab:
 
    ```bash
