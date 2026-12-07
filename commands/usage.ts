@@ -24,8 +24,26 @@ function usageFilePath(): string {
   return path.join(getAgentDir(), "decorated-pi-usage.jsonl");
 }
 
-function sessionsDir(): string {
+/** Where pi stores sessions when no custom directory is set: one
+ *  `--<sanitized cwd>--` folder per project. */
+function nativeSessionsDir(): string {
   return path.join(getAgentDir(), "sessions");
+}
+
+/**
+ * Directories scanned for session JSONL files.
+ *
+ * `--session-dir`, `PI_CODING_AGENT_SESSION_DIR` and the `sessionDir` setting
+ * move new sessions out of the default store, while sessions written before
+ * the switch stay behind — so both roots are scanned. `activeSessionDir` is
+ * `SessionManager.getSessionDir()`: the custom directory when one is in
+ * effect, the directory of the current session file otherwise, which the
+ * recursive scan of the default store already covers. The duplicate collapses.
+ */
+export function sessionRoots(activeSessionDir?: string | null): string[] {
+  const roots = [nativeSessionsDir()];
+  if (activeSessionDir) roots.push(activeSessionDir);
+  return Array.from(new Set(roots.map((root) => path.resolve(root))));
 }
 
 // ─── Types ─────────────────────────────────────────────────────────────────
@@ -85,7 +103,7 @@ export interface ModelSlice {
 
 async function collectSessionFiles(
   dir: string,
-  files: string[],
+  files: Set<string>,
   signal?: AbortSignal,
 ): Promise<void> {
   try {
@@ -96,7 +114,7 @@ async function collectSessionFiles(
       if (entry.isDirectory()) {
         await collectSessionFiles(full, files, signal);
       } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-        files.push(full);
+        files.add(full);
       }
     }
   } catch {
@@ -205,12 +223,17 @@ async function ingestSessionFile(
 
 // ─── Incremental sync ──────────────────────────────────────────────────────
 
-export async function syncUsageIndex(signal?: AbortSignal): Promise<void> {
+export async function syncUsageIndex(
+  signal?: AbortSignal,
+  activeSessionDir?: string,
+): Promise<void> {
   const index = loadUsageIndex();
-  const files: string[] = [];
+  const files = new Set<string>();
   const seenHashes = new Set<string>();
 
-  await collectSessionFiles(sessionsDir(), files, signal);
+  for (const root of sessionRoots(activeSessionDir)) {
+    await collectSessionFiles(root, files, signal);
+  }
 
   for (const filePath of files) {
     if (signal?.aborted) return;
@@ -247,23 +270,25 @@ export async function syncUsageIndex(signal?: AbortSignal): Promise<void> {
   }
 
   // prune stale entries
-  const existing = new Set(files);
   for (const key of Object.keys(index)) {
-    if (!existing.has(key)) delete index[key];
+    if (!files.has(key)) delete index[key];
   }
 
   saveUsageIndex(index);
 }
 
 /** Full rebuild: clear index + JSONL, re-import everything. */
-export async function rebuildUsageIndex(signal?: AbortSignal): Promise<void> {
+export async function rebuildUsageIndex(
+  signal?: AbortSignal,
+  activeSessionDir?: string,
+): Promise<void> {
   saveUsageIndex({});
   try {
     await fsPromises.truncate(usageFilePath(), 0);
   } catch {
     // file may not exist yet
   }
-  await syncUsageIndex(signal);
+  await syncUsageIndex(signal, activeSessionDir);
 }
 
 // ─── Read our JSONL ────────────────────────────────────────────────────────
@@ -502,6 +527,14 @@ export function registerUsageCommand(pi: ExtensionAPI): void {
 
       const currentSessionFile = (ctx.sessionManager as any).getSessionFile?.() ??
         (ctx.sessionManager as any).getSessionPath?.() ?? undefined;
+      // The directory new sessions are written to. Optional call: pi before
+      // 1.8 answered `getSessionDir` from an older shape of the readonly view.
+      let activeSessionDir: string | undefined;
+      try {
+        activeSessionDir = (ctx.sessionManager as any).getSessionDir?.();
+      } catch {
+        activeSessionDir = undefined;
+      }
 
       // Phase 1: loading
       const report = await ctx.ui.custom<UsageReport | null>((tui, theme, _kb, done) => {
@@ -519,7 +552,7 @@ export function registerUsageCommand(pi: ExtensionAPI): void {
         let finished = false;
         const controller = new AbortController();
 
-        syncUsageIndex(controller.signal)
+        syncUsageIndex(controller.signal, activeSessionDir)
           .then(() => {
             if (finished) return;
             finished = true;
@@ -558,7 +591,7 @@ export function registerUsageCommand(pi: ExtensionAPI): void {
       await ctx.ui.custom<void>((tui, theme, _kb, done) => {
         const rebuild = async () => {
           try {
-            await rebuildUsageIndex();
+            await rebuildUsageIndex(undefined, activeSessionDir);
             const entries = readUsageEntries();
             return aggregate(entries, currentSessionFile);
           } catch {

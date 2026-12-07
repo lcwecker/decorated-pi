@@ -27,7 +27,7 @@ import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
-import { readUsageEntries, rebuildUsageIndex, syncUsageIndex } from "../commands/usage.js";
+import { readUsageEntries, rebuildUsageIndex, sessionRoots, syncUsageIndex } from "../commands/usage.js";
 import { agentDir } from "./agent-dir.js";
 
 // ─── Environment isolation ─────────────────────────────────────────────────
@@ -40,7 +40,12 @@ const tempDir = agentDir();
 
 beforeEach(async () => {
   // Start each test from a clean usage state.
-  for (const entry of ["sessions", "decorated-pi-usage.jsonl", "decorated-pi.json"]) {
+  for (const entry of [
+    "sessions",
+    "custom-sessions",
+    "decorated-pi-usage.jsonl",
+    "decorated-pi.json",
+  ]) {
     await fsPromises.rm(path.join(tempDir, entry), { recursive: true, force: true });
   }
 });
@@ -115,6 +120,15 @@ async function writeSessionFile(filename: string, lines: string[]): Promise<stri
 
 async function appendToSessionFile(full: string, lines: string[]): Promise<void> {
   await fsPromises.appendFile(full, lines.join("\n") + "\n");
+}
+
+const customDir = () => path.join(tempDir, "custom-sessions");
+
+async function writeCustomSessionFile(filename: string, lines: string[]): Promise<string> {
+  await fsPromises.mkdir(customDir(), { recursive: true });
+  const full = path.join(customDir(), filename);
+  await fsPromises.writeFile(full, lines.join("\n") + "\n");
+  return full;
 }
 
 const usageFile = () => path.join(tempDir, "decorated-pi-usage.jsonl");
@@ -276,6 +290,68 @@ describe("ingest — output breakdown", () => {
     expect(entry!.output).toBe(40);
     expect(entry!.reasoning).toBeUndefined();
     expect(entry!.imageOutput).toBeUndefined();
+  });
+});
+
+describe("sessionRoots — session directories", () => {
+  it("scans the default store plus the active session directory", () => {
+    const roots = sessionRoots(customDir());
+    expect(roots).toContain(path.join(tempDir, "sessions"));
+    expect(roots).toContain(customDir());
+  });
+
+  it("collapses a directory the default store already covers", () => {
+    expect(sessionRoots(path.join(tempDir, "sessions"))).toEqual([path.join(tempDir, "sessions")]);
+    expect(sessionRoots(undefined)).toEqual([path.join(tempDir, "sessions")]);
+  });
+});
+
+describe("syncUsageIndex — custom session directory", () => {
+  it("ingests sessions from the custom directory next to the default store", async () => {
+    await writeSessionFile("s1.jsonl", [
+      sessionHeader(),
+      assistantMessage({ ts: 1_000, provider: "p", model: "m", input: 10, cost: 0.01 }),
+    ]);
+    const custom = await writeCustomSessionFile("s2.jsonl", [
+      sessionHeader(),
+      assistantMessage({ ts: 2_000, provider: "p", model: "m", input: 20, cost: 0.02 }),
+    ]);
+
+    await syncUsageIndex(undefined, customDir());
+
+    const entries = readUsageEntries();
+    expect(entries.map((e) => e.sessionFile).sort()).toEqual(
+      [path.join(tempDir, "sessions", "s1.jsonl"), custom].sort(),
+    );
+    expect(entries.reduce((sum, e) => sum + e.input, 0)).toBe(30);
+  });
+
+  it("does not double count when the custom directory is the default store", async () => {
+    await writeSessionFile("s1.jsonl", [
+      sessionHeader(),
+      assistantMessage({ ts: 1_000, provider: "p", model: "m", input: 10, cost: 0.01 }),
+    ]);
+
+    await syncUsageIndex(undefined, path.join(tempDir, "sessions"));
+
+    const entries = readUsageEntries();
+    expect(entries).toHaveLength(1);
+    expect(entries[0].input).toBe(10);
+  });
+
+  it("keeps a custom directory's sessions across a switch back to the default", async () => {
+    await writeCustomSessionFile("s2.jsonl", [
+      sessionHeader(),
+      assistantMessage({ ts: 2_000, provider: "p", model: "m", input: 20, cost: 0.02 }),
+    ]);
+
+    await syncUsageIndex(undefined, customDir());
+    expect(readUsageEntries()).toHaveLength(1);
+
+    // Next run without a custom directory: the JSONL keeps the imported
+    // entries, so all-time totals stay intact.
+    await syncUsageIndex();
+    expect(readUsageEntries()).toHaveLength(1);
   });
 });
 
