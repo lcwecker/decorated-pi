@@ -104,7 +104,7 @@ describe("sortSystemPromptOptions", () => {
   });
 });
 
-// ─── Decorated Pi Guidance: main block + codegraph follows MCP server switch ──────────
+// ─── Decorated Pi Guidance: main block + per-module guidance ──────────────────
 
 import * as fs from "node:fs";
 import * as path from "node:path";

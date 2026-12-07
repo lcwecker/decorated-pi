@@ -46,12 +46,6 @@ import { registerWebSearchTool } from "./tools/websearch/index.js";
 import { registerWebFetchTool } from "./tools/webfetch/index.js";
 import { registerPdfReaderTools } from "./tools/pdf/index.js";
 import { CodeReviewRuntime, registerCodeReviewRenderer } from "./tools/code-review/index.js";
-import {
-  registerBuiltinMcpServers,
-  collectBuiltinMcpDependencyStatuses,
-  migrateLegacyGlobalMcpConfig,
-  migrateProjectMcpConfig,
-} from "./tools/mcp.js";
 
 import { registerDpModelCommand } from "./commands/dp-model.js";
 import { registerDpSettingsCommand } from "./commands/dp-settings.js";
@@ -178,34 +172,6 @@ export default async function (pi: ExtensionAPI) {
   // from an extension — its schema and its description belong to pi — so the
   // page window is declared as a tool of our own instead.
   registerPdfReaderTools(pi);
-
-  // MCP: pi's built-in MCP extension owns the protocol, the connection
-  // lifecycle, the tool registration and /mcp. All this module does is hand
-  // it the server the pack ships (tools/mcp.ts) — codegraph, in a project
-  // that has a .codegraph index. Disabling the module registers nothing, and
-  // the user's own mcp.json servers still connect.
-  if (isModuleEnabled("mcp")) {
-    // The factory runs before any session exists, so the launch directory is
-    // the project here — the codegraph gate and the LSP servers read it the
-    // same way. A session that moves elsewhere picks the next answer up on
-    // `/reload`.
-    const cwd = process.cwd();
-    // Global servers used to live in the pack's decorated-pi.json, project
-    // servers in <cwd>/.pi/agent/mcp.json; pi reads its own mcp.json files.
-    // Move the entries over once each.
-    migrateLegacyGlobalMcpConfig();
-    migrateProjectMcpConfig(cwd);
-    registerBuiltinMcpServers(pi, cwd);
-    for (const dep of collectBuiltinMcpDependencyStatuses(cwd)) {
-      if (dep.state !== "ok") {
-        sk.declareMissing({
-          name: dep.label, // binary name (e.g. "codegraph")
-          module: "mcp",
-          hint: dep.detail,
-        });
-      }
-    }
-  }
 
   // ── Commands ──────────────────────────────────────────────────────────
   registerDpModelCommand(pi);

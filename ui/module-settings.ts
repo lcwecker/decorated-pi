@@ -9,13 +9,11 @@
 import { keyText, type Theme as PiTheme, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { Container, SettingsList, type TUI, type SettingsListTheme, type SettingItem, type Component } from "@earendil-works/pi-tui";
 import { getAllModuleSettings, setModuleEnabled, isModuleEnabled, type ModuleSettings, getDependencyPath, setDependencyPath, isDontBother, setDontBother, getDependencyView, listDependencyViewNames } from "../settings.js";
-import { listMcpBinaryNames } from "../tools/mcp.js";
 import { listWakatimeBinaryNames } from "../hooks/wakatime.js";
 
 type ModuleName =
   | "patchOverrideEdit"
   | "lsp"
-  | "mcp"
   | "websearch"
   | "webFetch"
   | "wakatime"
@@ -27,7 +25,6 @@ type ModuleName =
 const MODULE_LABELS: Record<ModuleName, string> = {
   patchOverrideEdit: "patchOverrideEdit",
   lsp: "LSP",
-  mcp: "MCP",
   websearch: "Web search",
   webFetch: "Web fetch",
   wakatime: "WakaTime",
@@ -40,7 +37,6 @@ const MODULE_LABELS: Record<ModuleName, string> = {
 const MODULE_DESCS: Record<ModuleName, string> = {
   patchOverrideEdit: "Replace Pi native edit with patch tool (targeted string replacement)",
   lsp: "Language server navigation: definition, references, document symbols, rename",
-  mcp: "Builtin MCP server (codegraph) handed to pi's MCP extension",
   websearch: "Keyless web search over AnySearch, Exa and Parallel, with automatic fallback",
   webFetch: "Read a URL as markdown/text/HTML — locally first, rendering backend on failure",
   wakatime: "Send coding activity heartbeats to WakaTime",
@@ -72,7 +68,7 @@ const CATEGORIES: Record<CategoryId, CategoryDef> = {
   tools: {
     label: "Tools",
     description: "LLM-callable tools",
-    modules: ["ask", "lsp", "mcp", "patchOverrideEdit", "webFetch", "websearch"],
+    modules: ["ask", "lsp", "patchOverrideEdit", "webFetch", "websearch"],
   },
 };
 
@@ -109,7 +105,6 @@ const MODULE_TO_CATEGORY: Record<ModuleName, CategoryId> = {
   patchOverrideEdit: "tools",
   ask: "tools",
   lsp: "tools",
-  mcp: "tools",
   websearch: "tools",
   webFetch: "tools",
   wakatime: "hooks",
@@ -247,10 +242,7 @@ class DependencyBinarySubmenu extends Container {
  *  The dependency rows and their summary both read this list, so a new
  *  dependency shows up in both places after one edit. */
 function listKnownBinaryNames(): string[] {
-  return [
-    ...listWakatimeBinaryNames(),
-    ...listMcpBinaryNames(),
-  ];
+  return listWakatimeBinaryNames();
 }
 
 class DependenciesSubmenu extends Container {
@@ -310,7 +302,7 @@ export class ModuleSettingsComponent extends Container {
     categoryItems.splice(1, 0, {
       id: "dependencies",
       label: "Dependencies",
-      description: "Override binary paths (wakatime-cli, codegraph)",
+      description: "Override binary paths (wakatime-cli)",
       currentValue: summaryForDependencies(),
       submenu: (_currentValue, done) => new DependenciesSubmenu(theme, ui, done),
     });

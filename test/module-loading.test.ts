@@ -160,10 +160,6 @@ describe("index.ts — conditional loading structure (new architecture)", () => 
     expect(indexSrc).toContain("createLspModule");
   });
 
-  it("gates MCP tool registration behind isModuleEnabled", () => {
-    expect(indexSrc).toContain('if (isModuleEnabled("mcp"))');
-  });
-
   it("gates the web tools behind isModuleEnabled", () => {
     expect(indexSrc).toContain('if (isModuleEnabled("websearch"))');
     expect(indexSrc).toContain("registerWebSearchTool");
@@ -197,12 +193,6 @@ describe("index.ts — conditional loading structure (new architecture)", () => 
     expect(indexSrc).toContain("createRetryModule");
     expect(indexSrc).toContain('if (isModuleEnabled("usage"))');
     expect(indexSrc).toContain("registerUsageCommand");
-  });
-
-  it("gates MCP server registration behind isModuleEnabled(mcp)", () => {
-    // /mcp, the connections and the tool registration live in pi's built-in
-    // MCP extension now; the pack only contributes its two server definitions.
-    expect(indexSrc).toMatch(/if\s*\(\s*isModuleEnabled\(["']mcp["']\)\s*\)[\s\S]*?registerBuiltinMcpServers\(pi, cwd\)/);
   });
 
   it("imports isModuleEnabled from settings", () => {

@@ -61,7 +61,6 @@ function moduleConfig(patchOverrideEdit: boolean) {
         patchOverrideEdit,
         ask: false,
         lsp: false,
-        mcp: false,
         websearch: false,
         webFetch: false,
       },
@@ -102,7 +101,7 @@ describe("extension load smoke test", () => {
     // Use a deterministic config so command/tool registration is stable.
     const clean = {
       modules: {
-        tools: { patchOverrideEdit: true, ask: true, lsp: false, mcp: false },
+        tools: { patchOverrideEdit: true, ask: true, lsp: false },
         hooks: { wakatime: true },
         commands: { retry: true, usage: true },
       },
@@ -132,8 +131,8 @@ describe("extension load smoke test", () => {
     const mod = await import("../index.js");
     const mockPi = makeMockPi();
     await mod.default(mockPi);
-    // With mcp disabled, /mcp is not registered. Core commands are always
-    // present: dp-model, dp-settings, retry. /usage is also enabled.
+    // Core commands are always present: dp-model, dp-settings, retry.
+    // /usage is also enabled.
     expect(mockPi.log.commands).toEqual(
       expect.arrayContaining(["dp-model", "dp-settings", "retry"]),
     );

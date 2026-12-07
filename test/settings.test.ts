@@ -124,12 +124,15 @@ describe("Module Settings", () => {
     expect(settings.hooks.tps).toBe(true);
   });
 
-  it("does not expose codegraph as a module switch", () => {
-    // codegraph is now just an MCP server, not a top-level module toggle.
+  it("does not expose removed modules", () => {
+    // codegraph and the MCP server handover are gone; a config that still
+    // carries the old key loses it on load instead of listing it.
     const settings = getAllModuleSettings();
-    expect("codegraph" in settings.tools).toBe(false);
-    expect("codegraph" in settings.hooks).toBe(false);
-    expect("codegraph" in settings.commands).toBe(false);
+    for (const removed of ["codegraph", "mcp"]) {
+      expect(removed in settings.tools).toBe(false);
+      expect(removed in settings.hooks).toBe(false);
+      expect(removed in settings.commands).toBe(false);
+    }
   });
 
   it("isModuleEnabled returns true by default", () => {
@@ -178,6 +181,19 @@ describe("Module Settings", () => {
     const config = loadConfig();
     expect((config.modules as any)?.safety).toBeUndefined();
     expect((config.modules as any)?.secretRedaction).toBeUndefined();
+  });
+
+  it("drops the removed mcp switch, nested or flat", () => {
+    saveConfig({ modules: { tools: { mcp: false, lsp: false } } as any });
+    let config = loadConfig();
+    expect((config.modules?.tools as any)?.mcp).toBeUndefined();
+    // The switches next to it survive the cleanup.
+    expect(config.modules?.tools?.lsp).toBe(false);
+
+    saveConfig({ modules: { mcp: true } as any });
+    config = loadConfig();
+    expect((config.modules as any)?.mcp).toBeUndefined();
+    expect((config.modules?.tools as any)?.mcp).toBeUndefined();
   });
 
   it("migrates legacy inner names and drops removed redact settings", () => {
@@ -237,21 +253,21 @@ describe("moduleSnapshot", () => {
 
   it("moduleSnapshotChanged returns true after a module toggle", () => {
     captureModuleSnapshot();
-    setModuleEnabled("mcp", !isModuleEnabled("mcp"));
+    setModuleEnabled("lsp", !isModuleEnabled("lsp"));
     expect(moduleSnapshotChanged()).toBe(true);
   });
 
   it("moduleSnapshotChanged returns false when toggle is reverted to original", () => {
-    const originalMcp = isModuleEnabled("mcp");
+    const original = isModuleEnabled("lsp");
     captureModuleSnapshot();
-    setModuleEnabled("mcp", !originalMcp);
-    setModuleEnabled("mcp", originalMcp);
+    setModuleEnabled("lsp", !original);
+    setModuleEnabled("lsp", original);
     expect(moduleSnapshotChanged()).toBe(false);
   });
 
   it("recapture picks up the current effective state as the new baseline", () => {
     captureModuleSnapshot();
-    setModuleEnabled("mcp", !isModuleEnabled("mcp"));
+    setModuleEnabled("lsp", !isModuleEnabled("lsp"));
     expect(moduleSnapshotChanged()).toBe(true);
     captureModuleSnapshot();
     expect(moduleSnapshotChanged()).toBe(false);

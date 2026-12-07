@@ -31,7 +31,7 @@ decorated-pi/
 - A hook does not care whether the triggering tool was registered by us or by pi core.
 - A command does not participate in the agent loop. When it needs agent-loop state (e.g. `/retry`'s in-flight flag), the state object is created by the command module and the reset lives in a hook module (see `hooks/retry.ts`).
 - The skeleton (`hooks/skeleton.ts`) is the only place that calls `pi.on(...)`.
-- MCP is owned by pi's built-in MCP extension: it reads `mcp.json`, connects, registers the `mcp__<server>__<tool>` tools and serves `/mcp`. `tools/mcp.ts` is not a tool module — it registers the pack's two server definitions with `pi.registerMcpServer()` and migrates the legacy project server list.
+- MCP belongs to pi's built-in MCP extension: it reads `mcp.json`, connects, registers the `mcp__<server>__<tool>` tools and serves `/mcp`. The pack registers no MCP server and reads `mcp.json` for nothing.
 - A component's `render()` output is read-only (pi-tui 1.6+): `Container`, `Box`, `Text` and `Markdown` hand back the same cached array while nothing changed, so a subclass copies before editing (`[...super.render(width)]`) and returns a new array when its output changed. Rebuilding a child tree on every frame also throws away the children's own caches — key the rebuild on the state it was built from (see `LiveReviewComponent` in `tools/code-review/index.ts`).
 
 ### Skeleton — `hooks/skeleton.ts`
@@ -113,7 +113,7 @@ Organization rules:
   - `test/setup-agent-dir.ts` (vitest `setupFiles`) points `PI_CODING_AGENT_DIR` at a fresh temp directory per spec file. That also lets spec files run in parallel.
   - Specs build agent-dir paths with `agentDir()` / `agentDirFile()` from `test/agent-dir.ts` instead of `os.homedir()`.
   - Because the agent dir is throwaway, specs need no `backupConfig` / `restoreConfig` around it.
-  - Anything that would reach the network on a cold cache must be disabled or mocked in the spec (e.g. the URL-based builtin MCP servers, which pi's MCP extension would connect on session start).
+  - Anything that would reach the network on a cold cache must be disabled or mocked in the spec (e.g. the URL-based builtin MCP servers pi's MCP extension would connect on session start).
 
 ## Release
 

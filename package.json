@@ -6,12 +6,10 @@
         "pi",
         "pi-package",
         "pi-extension",
-        "mcp",
         "security",
         "lsp",
         "lsp-client",
-        "secret-redaction",
-        "codegraph"
+        "secret-redaction"
     ],
     "license": "MIT",
     "repository": {

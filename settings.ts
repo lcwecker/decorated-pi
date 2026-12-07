@@ -42,8 +42,6 @@ export interface ModuleSettings {
     ask?: boolean;
     /** Language server navigation: definition, references, document symbols, rename. */
     lsp?: boolean;
-    /** Hand the builtin MCP server (codegraph) to pi's MCP module. */
-    mcp?: boolean;
     /** Keyless web search over AnySearch, Exa and Parallel, with automatic fallback. */
     websearch?: boolean;
     /** Read a URL as markdown/text/HTML — locally first, rendering backend on failure. */
@@ -71,9 +69,9 @@ export interface UsageIndexEntry {
 
 /** Per-binary dependency override.
  *
- *  Keyed by binary name (e.g. "wakatime-cli", "gopls",
- *  "codegraph"). `path` injects an extra search location into which();
- *  `dontBother` silences missing-dependency notifications for this binary. */
+ *  Keyed by binary name (e.g. "wakatime-cli", "gopls"). `path` injects an
+ *  extra search location into which(); `dontBother` silences
+ *  missing-dependency notifications for this binary. */
 export interface DependencySettings {
   /** Absolute path to the binary (file) or a directory to search. Injected
    *  into which()'s extendPath, so it's tried before $PATH. */
@@ -350,7 +348,6 @@ const DEFAULT_MODULES: Required<ModuleSettings> = {
     patchOverrideEdit: true,
     ask: true,
     lsp: true,
-    mcp: true,
     websearch: true,
     webFetch: true,
   },
@@ -369,7 +366,6 @@ const MODULE_TO_CATEGORY: Record<string, keyof ModuleSettings> = {
   patchOverrideEdit: "tools",
   ask: "tools",
   lsp: "tools",
-  mcp: "tools",
   websearch: "tools",
   webFetch: "tools",
   wakatime: "hooks",
@@ -407,6 +403,13 @@ function migrateModuleSettings(config: DecoratedPiConfig): boolean {
     }
   }
   renameInCategory("tools", "patch", "patchOverrideEdit");
+  // The MCP server handover is gone. Dropping the key keeps the written
+  // settings honest about which switches exist.
+  const tools = result.tools as Record<string, boolean> | undefined;
+  if (tools && "mcp" in tools) {
+    delete tools.mcp;
+    migrated = true;
+  }
   const hooks = result.hooks as Record<string, boolean> | undefined;
   for (const removedKey of ["secretRedaction", "safety"]) {
     if (hooks && removedKey in hooks) {
@@ -420,7 +423,6 @@ function migrateModuleSettings(config: DecoratedPiConfig): boolean {
     patchOverrideEdit: ["tools", "patchOverrideEdit"],
     ask: ["tools", "ask"],
     lsp: ["tools", "lsp"],
-    mcp: ["tools", "mcp"],
     wakatime: ["hooks", "wakatime"],
     retry: ["commands", "retry"],
     usage: ["commands", "usage"],
@@ -429,7 +431,7 @@ function migrateModuleSettings(config: DecoratedPiConfig): boolean {
 
   for (const [key, value] of Object.entries(config.modules)) {
     if (key === "tools" || key === "hooks" || key === "commands") continue;
-    if (key === "secretRedaction" || key === "safety") {
+    if (key === "secretRedaction" || key === "safety" || key === "mcp") {
       migrated = true;
       continue;
     }

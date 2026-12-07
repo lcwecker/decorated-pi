@@ -76,7 +76,7 @@ describe("Tools submenu — module rows", () => {
   it("still toggles plain modules from the same list", () => {
     const component = new ModuleSettingsComponent({} as any, theme, makeUi(), () => {});
     walk(component, [DOWN, DOWN, DOWN, ENTER]);
-    // Tools rows: ask, lsp, mcp, patchOverrideEdit, webFetch, websearch.
+    // Tools rows: ask, lsp, patchOverrideEdit, webFetch, websearch.
     walk(component, [DOWN, ENTER]);
     expect(isModuleEnabled("lsp")).toBe(false);
     expect(isModuleEnabled("ask")).toBe(true);
@@ -97,7 +97,8 @@ describe("Dependencies submenu", () => {
     for (let step = 0; step < 30; step++) seen += walk(component, [DOWN]);
 
     expect(seen).toContain("wakatime-cli");
-    expect(seen).toContain("codegraph");
+    // The pack ships no MCP server, so codegraph is not a dependency row.
+    expect(seen).not.toContain("codegraph");
     // A language server is an optional tool the host already has, not a
     // dependency of this pack: it has no row here.
     expect(seen).not.toContain("clangd");
@@ -123,9 +124,9 @@ describe("Dependencies submenu", () => {
 
 describe("submenu completion", () => {
   it("shows a category's summary once its submenu closes", () => {
-    // Independent of whatever an earlier case left behind: start with all six
+    // Independent of whatever an earlier case left behind: start with all five
     // Tools modules on.
-    for (const module of ["ask", "lsp", "mcp", "patchOverrideEdit", "webFetch", "websearch"] as const) {
+    for (const module of ["ask", "lsp", "patchOverrideEdit", "webFetch", "websearch"] as const) {
       setModuleEnabled(module, true);
     }
     const component = new ModuleSettingsComponent({} as any, theme, makeUi(), () => {});
@@ -134,7 +135,7 @@ describe("submenu completion", () => {
     expect(isModuleEnabled("ask")).toBe(false);
     walk(component, [ESC]); // close the submenu
 
-    expect(walk(component, [])).toContain("5/6 on");
+    expect(walk(component, [])).toContain("4/5 on");
   });
 
   it("closes the whole view on cancel", () => {
@@ -227,13 +228,13 @@ describe("dependency binary submenu", () => {
   });
 
   it("shows a binary the resolver could not find", () => {
-    // The rows are sorted; "codegraph" is the first of the two the pack keeps
-    // (wakatime-cli is the other). Recorded before construction, because the
-    // row text is built from the resolution shadow when the row is created.
-    recordDependencyResolution("codegraph", null);
+    // The only row the pack keeps is wakatime-cli. Recorded before
+    // construction, because the row text is built from the resolution shadow
+    // when the row is created.
+    recordDependencyResolution("wakatime-cli", null);
 
     const { component, name } = openDependencies();
-    expect(name).toBe("codegraph");
+    expect(name).toBe("wakatime-cli");
     expect(walk(component, [])).toContain("(not found)");
 
     walk(component, [ENTER, DOWN, ENTER]); // dontBother: off → on

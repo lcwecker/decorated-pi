@@ -20,8 +20,6 @@ Multiple layers of token savings that compound across every session.
 
 **Talk Normal Prompt** — injects a response-style prompt adapted from [talk-normal](https://github.com/hexiecs/talk-normal) (prompt.md v0.6.2), trimming filler, summary stamps, conditional follow-up menus, negation-frame phrasing, and verbose framing. This reduces assistant output tokens and keeps visible reasoning / explanation blocks tighter.
 
-**Codegraph** — integrates [codegraph](https://github.com/colbymchenry/codegraph) to offer a code map of your project, so the LLM can navigate symbols and call graphs without chaining `ls` → `grep` → `read`. **Create and maintain the project index yourself; see the [codegraph documentation](https://github.com/colbymchenry/codegraph/blob/main/README.md).**
-
 **Auxiliary Models** — offloads heavy-but-dumb tasks to cheaper models so your primary model only pays for the hard work:
 
 - **Image Read Fallback** — detects image type via magic bytes, calls a configured vision-capable model, and injects the analysis text, so your main model never touches image tokens
@@ -33,7 +31,6 @@ Multiple layers of token savings that compound across every session.
 **Cache‑friendly Design** — stable system prompt prefix:
 
 - tool definitions, guidelines, and skills are sorted alphabetically so the system prompt stays deterministic for the same project and configuration
-- MCP servers are registered with pi's built-in MCP extension, so the session keeps one connection path and one tool list
 
 **Pi Native Prompt Slimming** — moves the default Pi documentation block out of the system prompt and into a builtin `pi-docs` skill, so the docs reference loads on demand instead of sitting in every turn's prompt.
 
@@ -98,39 +95,7 @@ Two native tools, both keyless. Search runs through three hosted backends and fa
 
 > Behind an HTTP proxy, Node's `fetch` connects directly and times out even though `curl` works — set `NODE_USE_ENV_PROXY=1` on Node 24+ to make it honour `HTTPS_PROXY`. Failure messages say so when a proxy variable is set.
 
-### 4. MCP Ecosystem
-
-Protocol, connections, tool registration and `/mcp` come from pi's built-in MCP extension. The pack contributes the one server definition it cannot do without, handed over with `pi.registerMcpServer()` and named by pi as `mcp__<server>__<tool>`:
-
-| Server | Tool Prefix | Source |
-| --- | --- | --- |
-| codegraph | `mcp__codegraph__*` | local `codegraph` CLI, only where a `.codegraph` index exists |
-
-**Custom servers** in `~/.pi/agent/mcp.json` (global) or `.pi/mcp.json` (project, trusted projects only). Project entries replace global entries with the same name, and an `mcp.json` entry of the same name takes precedence over the builtin registration.
-
-```json
-{
-  "mcpServers": {
-    "my-server": {
-      "url": "https://my-mcp.example.com/mcp",
-      "enabled": true
-    },
-    "my-disabled": {
-      "url": "https://my-mcp.example.com/other",
-      "enabled": false
-    },
-    "my-stdio": {
-      "command": "npx",
-      "args": ["-y", "my-mcp-server"],
-      "env": { "DEBUG": "1" }
-    }
-  }
-}
-```
-
-Use `/mcp` to sign in, reconnect, enable or disable a server and change its exposure — the servers the pack ships appear there with scope `extension`. Servers speak stdio or streamable HTTP; the SSE transport of the older MCP spec is not available. An `mcp.json` entry of the same name replaces a builtin server, and it has to carry a valid `command`/`url` for the override to be accepted — `{ "codegraph": { "command": "codegraph", "args": ["serve", "--mcp"], "enabled": false } }` switches it off. Servers the pack used to read from a project's `.pi/agent/mcp.json` are moved to `.pi/mcp.json` the next time the pack loads with the MCP module enabled — and like any project entry they count only in a trusted project.
-
-### 5. Other
+### 4. Other
 
 - `/code-review [prompt]` — offload review of current SCM changes, or of a scope described in the prompt (e.g. a file/directory path, also without a git/svn repository), to a separately configured model, avoiding a `/model` switch in the main session and preserving its prompt cache. Without a scope the reviewer inspects the working tree itself via read-only SCM commands, but requires at least one tracked change (A/M/D/R/…); a tree with only untracked files (or none at all) needs an explicit scope.
 - `/usage` — token stats with cache‑hit rate, per‑model breakdown (Session / Today / This Week / This Month / All Time)
@@ -149,7 +114,6 @@ Runtime settings live in `~/.pi/agent/decorated-pi.json`. Run `/dp-settings` to 
       "patchOverrideEdit": true,
       "ask": true,
       "lsp": true,
-      "mcp": true,
       "websearch": true,
       "webFetch": true
     },
@@ -171,7 +135,7 @@ Runtime settings live in `~/.pi/agent/decorated-pi.json`. Run `/dp-settings` to 
 ```
 
 - `modules` can be toggled on/off to enable/disable features. All are enabled by default.
-- `dependencies[binaryName].path` overrides the lookup location for a binary (file or directory). `dependencies[binaryName].dontBother` silences missing-dependency notifications for that binary. Both are optional. `wakatime-cli` and `codegraph` are the two binaries `/dp-settings → Dependencies` lists; a language server is configured the same way in the file, and reports itself through its own tool error when it is absent.
+- `dependencies[binaryName].path` overrides the lookup location for a binary (file or directory). `dependencies[binaryName].dontBother` silences missing-dependency notifications for that binary. Both are optional. `wakatime-cli` is the binary `/dp-settings → Dependencies` lists; a language server is configured the same way in the file, and reports itself through its own tool error when it is absent.
 
 ## License
 
