@@ -43,8 +43,7 @@ beforeEach(async () => {
   for (const entry of [
     "sessions",
     "custom-sessions",
-    "decorated-pi-usage.jsonl",
-    "decorated-pi.json",
+    "decorated-pi",
   ]) {
     await fsPromises.rm(path.join(tempDir, entry), { recursive: true, force: true });
   }
@@ -131,7 +130,7 @@ async function writeCustomSessionFile(filename: string, lines: string[]): Promis
   return full;
 }
 
-const usageFile = () => path.join(tempDir, "decorated-pi-usage.jsonl");
+const usageFile = () => path.join(tempDir, "decorated-pi", "usage.jsonl");
 
 // ─── Tests ────────────────────────────────────────────────────────────────
 
@@ -380,7 +379,7 @@ describe("rebuildUsageIndex — full rebuild", () => {
     expect(readUsageEntries()).toHaveLength(3);
   });
 
-  it("clears the decorated-pi-usage.jsonl file", async () => {
+  it("clears the usage index file", async () => {
     await writeSessionFile("s1.jsonl", [
       sessionHeader(),
       assistantMessage({ ts: 1_000, provider: "p", model: "m", input: 10, cost: 0.01 }),

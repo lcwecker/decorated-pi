@@ -34,6 +34,7 @@ import {
   resolveDependency,
   captureModuleSnapshot,
   moduleSnapshotChanged,
+  loadUsageIndex,
   type DecoratedPiConfig,
   type ModuleSettings,
 } from "../settings.js";
@@ -42,7 +43,7 @@ import {
 // Every agent-dir path resolves through getAgentDir(), which the vitest
 // setup file points at a per-spec temp directory.
 
-const CONFIG_FILE = agentDirFile("decorated-pi.json");
+const CONFIG_FILE = agentDirFile("decorated-pi/config.json");
 
 // ═══════════════════════════════════════════════════════════════════════════
 // formatModelKey / parseModelKey
@@ -482,12 +483,76 @@ describe("Model key getters/setters", () => {
 // ── Agent dir resolution ──────────────────────────────────────────────────
 
 describe("agent dir resolution", () => {
-  it("writes decorated-pi.json under PI_CODING_AGENT_DIR", () => {
+  it("writes config.json under PI_CODING_AGENT_DIR", () => {
     // settings.ts must resolve through pi's getAgentDir(). Hardcoding
     // os.homedir() would ignore a relocated agent dir and would also defeat
     // the per-spec isolation in test/setup-agent-dir.ts.
     saveConfig({ imageModelKey: "resolution/model" });
-    expect(fs.existsSync(path.join(agentDir(), "decorated-pi.json"))).toBe(true);
+    expect(fs.existsSync(path.join(agentDir(), "decorated-pi", "config.json"))).toBe(true);
     expect(getImageModelKey()).toBe("resolution/model");
+  });
+});
+
+// ── Data directory migration ──────────────────────────────────────────────
+
+// The pack used to keep `decorated-pi.json` and `decorated-pi-usage.jsonl`
+// flat in the agent directory. Both move under `decorated-pi/`, and the flat
+// paths stop being read, so exactly one location can ever hold the state.
+
+describe("data directory migration", () => {
+  const legacyConfig = agentDirFile("decorated-pi.json");
+  const legacyUsage = agentDirFile("decorated-pi-usage.jsonl");
+  const newConfig = agentDirFile("decorated-pi/config.json");
+  const newUsage = agentDirFile("decorated-pi/usage.jsonl");
+
+  beforeEach(() => {
+    fs.rmSync(agentDirFile("decorated-pi"), { recursive: true, force: true });
+    for (const file of [legacyConfig, legacyUsage]) {
+      fs.rmSync(file, { force: true });
+    }
+  });
+
+  it("moves a flat config file to decorated-pi/config.json", () => {
+    fs.writeFileSync(legacyConfig, JSON.stringify({ imageModelKey: "legacy/model" }), "utf-8");
+
+    expect(getImageModelKey()).toBe("legacy/model");
+    expect(fs.existsSync(newConfig)).toBe(true);
+    expect(fs.existsSync(legacyConfig)).toBe(false);
+  });
+
+  it("moves the flat usage index alongside the config", () => {
+    fs.writeFileSync(legacyUsage, "{\"entry\":1}\n", "utf-8");
+
+    loadUsageIndex();
+    expect(fs.existsSync(newUsage)).toBe(true);
+    expect(fs.existsSync(legacyUsage)).toBe(false);
+  });
+
+  it("reads the new location and never the legacy one once both exist", () => {
+    fs.mkdirSync(agentDirFile("decorated-pi"), { recursive: true });
+    fs.writeFileSync(newConfig, JSON.stringify({ imageModelKey: "new/model" }), "utf-8");
+    fs.writeFileSync(legacyConfig, JSON.stringify({ imageModelKey: "stale/model" }), "utf-8");
+
+    expect(getImageModelKey()).toBe("new/model");
+    // A leftover from a partial move is left alone instead of being deleted
+    // behind the user's back. It is simply never read.
+    expect(fs.existsSync(legacyConfig)).toBe(true);
+    expect(JSON.parse(fs.readFileSync(legacyConfig, "utf-8")).imageModelKey).toBe("stale/model");
+  });
+
+  it("is idempotent", () => {
+    fs.writeFileSync(legacyConfig, JSON.stringify({ imageModelKey: "one/model" }), "utf-8");
+
+    expect(getImageModelKey()).toBe("one/model");
+    expect(getImageModelKey()).toBe("one/model");
+    expect(fs.existsSync(legacyConfig)).toBe(false);
+  });
+
+  it("creates the data directory only when something has to land in it", () => {
+    loadConfig();
+    expect(fs.existsSync(agentDirFile("decorated-pi"))).toBe(false);
+
+    saveConfig({ imageModelKey: "written/model" });
+    expect(fs.existsSync(agentDirFile("decorated-pi"))).toBe(true);
   });
 });

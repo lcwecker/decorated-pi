@@ -2,7 +2,7 @@
  * /usage — token usage statistics dashboard.
  *
  * Incrementally syncs pi session JSONL files into a local index
- * (~/.pi/agent/decorated-pi-usage.jsonl), then aggregates by time
+ * (~/.pi/agent/decorated-pi/usage.jsonl), then aggregates by time
  * slice and model for interactive display.
  *
  * Zero agent-loop hooks — purely command-driven.
@@ -15,13 +15,16 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { DynamicBorder, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Container, matchesKey, Spacer, Text } from "@earendil-works/pi-tui";
 
-import { loadUsageIndex, saveUsageIndex } from "../settings.js";
+import { dataDir, loadUsageIndex, migrateFlatFiles, saveUsageIndex } from "../settings.js";
 import { UsageReportComponent } from "../ui/usage.js";
 
 // ─── Paths ─────────────────────────────────────────────────────────────────
 
 function usageFilePath(): string {
-  return path.join(getAgentDir(), "decorated-pi-usage.jsonl");
+  // A pre-data-directory index is moved into place before it is read, so the
+  // path below is the only one this command ever touches.
+  migrateFlatFiles();
+  return path.join(dataDir(), "usage.jsonl");
 }
 
 /** Where pi stores sessions when no custom directory is set: one
@@ -214,6 +217,9 @@ async function ingestSessionFile(
 
     if (entries.length > 0) {
       const body = entries.map((e) => JSON.stringify(e)).join("\n") + "\n";
+      // The data directory is created on demand: a fresh install that has never
+      // written a config file has no `decorated-pi/` yet.
+      await fsPromises.mkdir(path.dirname(usageFilePath()), { recursive: true });
       await fsPromises.appendFile(usageFilePath(), body);
     }
   } finally {

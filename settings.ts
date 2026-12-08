@@ -1,7 +1,12 @@
 /**
  * Settings — 配置读写（唯一写文件）
  *
- * 所有其他模块只通过此文件访问 decorated-pi.json
+ * 所有其他模块只通过此文件访问 decorated-pi 的数据目录。
+ *
+ * 落盘布局（`<agent>/decorated-pi/`）：
+ *   config.json   — 本文件负责
+ *   usage.jsonl   — /usage 的索引（commands/usage.ts 通过 dataDir() 取路径）
+ *   ～用户的 statusline 脚本等，由各模块自行放进去
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -16,8 +21,56 @@ function configDir(): string {
   return getAgentDir();
 }
 
+/** The pack's own data directory. Everything this extension keeps on disk lives
+ *  under it, so the agent directory stays one entry per package. */
+export function dataDir(): string {
+  return path.join(configDir(), "decorated-pi");
+}
+
 function configFile(): string {
-  return path.join(configDir(), "decorated-pi.json");
+  return path.join(dataDir(), "config.json");
+}
+
+/** Files that lived flat in the agent directory before the data directory
+ *  existed, and where they live now. */
+const FLAT_MIGRATIONS: readonly [legacy: string, next: string][] = [
+  ["decorated-pi.json", "config.json"],
+  ["decorated-pi-usage.jsonl", "usage.jsonl"],
+];
+
+/**
+ * Move the pre-data-directory flat files into place.
+ *
+ * `rename` keeps the move atomic and leaves exactly one copy, which is the point:
+ * the legacy path is never read again, so two locations can never hold different
+ * state. When a rename cannot happen (a different filesystem, a read-only agent
+ * dir) the move falls back to copy-then-remove; if even that fails the legacy
+ * file is left alone and the next call retries.
+ *
+ * Cheap on the happy path: two `existsSync` calls once both files are gone, and
+ * no directory is created unless something actually has to move. A legacy file
+ * whose new-location counterpart already exists is a leftover from a partial
+ * move — it is left untouched (the new location is the truth) instead of being
+ * deleted behind the user's back.
+ */
+export function migrateFlatFiles(): void {
+  const dir = configDir();
+  for (const [legacyName, nextName] of FLAT_MIGRATIONS) {
+    const legacy = path.join(dir, legacyName);
+    const next = path.join(dataDir(), nextName);
+    if (!fs.existsSync(legacy) || fs.existsSync(next)) continue;
+    try {
+      fs.mkdirSync(dataDir(), { recursive: true });
+      fs.renameSync(legacy, next);
+    } catch {
+      try {
+        fs.copyFileSync(legacy, next);
+        fs.rmSync(legacy, { force: true });
+      } catch {
+        // Unwritable agent dir: leave it, retry on the next read.
+      }
+    }
+  }
 }
 
 export interface ProviderModelEntry {
@@ -109,6 +162,9 @@ export interface DecoratedPiConfigView extends Omit<DecoratedPiConfig, "dependen
 }
 
 export function loadConfig(): DecoratedPiConfig {
+  // Entry point for reading the pack's files: a flat legacy file is moved into
+  // the data directory before it is looked for at the new path.
+  migrateFlatFiles();
   try {
     const file = configFile();
     if (fs.existsSync(file)) {
@@ -125,7 +181,7 @@ export function loadConfig(): DecoratedPiConfig {
 }
 
 export function saveConfig(config: Partial<DecoratedPiConfig>) {
-  const dir = configDir();
+  const dir = dataDir();
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   const current = loadConfig();
   fs.writeFileSync(configFile(), JSON.stringify({ ...current, ...config }, null, 2), "utf-8");
@@ -155,7 +211,7 @@ export function loadProvider(name: string): ProviderCache | null {
 }
 
 export function saveProvider(name: string, data: ProviderCache) {
-  const dir = configDir();
+  const dir = dataDir();
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   const current = loadConfig();
   if (!current.providers) current.providers = {};

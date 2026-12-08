@@ -13,7 +13,7 @@
 
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import * as fs from "node:fs";
-import { agentDir, agentDirFile } from "./agent-dir.js";
+import { agentDirFile } from "./agent-dir.js";
 
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
@@ -38,8 +38,8 @@ vi.mock("node:fs", async (importOriginal) => {
 });
 
 // Isolated by test/setup-agent-dir.ts — never the developer's real agent dir.
-const CONFIG_DIR = agentDir();
-const CONFIG_FILE = agentDirFile("decorated-pi.json");
+const CONFIG_DIR = agentDirFile("decorated-pi");
+const CONFIG_FILE = agentDirFile("decorated-pi/config.json");
 
 function makeMockPi(): any {
   const log = {

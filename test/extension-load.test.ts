@@ -15,11 +15,11 @@
 
 import { describe, it, expect, beforeEach } from "vitest";
 import * as fs from "node:fs";
-import { agentDir, agentDirFile } from "./agent-dir.js";
+import { agentDirFile } from "./agent-dir.js";
 
 // Isolated by test/setup-agent-dir.ts — never the developer's real agent dir.
-const CONFIG_DIR = agentDir();
-const CONFIG_FILE = agentDirFile("decorated-pi.json");
+const CONFIG_DIR = agentDirFile("decorated-pi");
+const CONFIG_FILE = agentDirFile("decorated-pi/config.json");
 
 /** Minimal mock pi: just enough surface for setupXxx() to run, plus the
  *  handler registry and a live active-tool list so a test can dispatch an

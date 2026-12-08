@@ -9,7 +9,7 @@ decorated-pi/
 ├── AGENTS.md
 ├── package.json
 ├── index.ts                 # entry point: registers tools, commands, hooks, guidelines
-├── settings.ts              # ~/.pi/agent/decorated-pi.json read/write
+├── settings.ts              # ~/.pi/agent/decorated-pi/ read/write (the pack's data dir)
 ├── tools/                   # LLM-callable tools
 ├── hooks/                   # agent-loop event handlers
 ├── commands/                # slash commands
@@ -93,7 +93,7 @@ When a single tool file grows past ~1000 lines because one algorithm is doing se
 
 **New dependency**:
 1. Prefer a binary the host already has over a package. `resolveDependency(name)` in `settings.ts` resolves it (honouring a `/dp-settings` path override) and `utils/which.ts` does the lookup. The exception is PDF parsing: `unpdf` (a bundled pdfjs) replaces three poppler binaries and is the one dependency that works on every platform, including Windows; its image encoder is `sharp` (native prebuild, one code path — no pure-JS fallback to keep in sync).
-2. A binary needs all three hooks up: `resolveDependency(name)` at the call site, the name in `listDependencyViewNames([...])` in `ui/module-settings.ts` — the row list *and* `summaryForDependencies()` — and `sk.declareMissing({ name, module, hint })` in `index.ts`. Export a `list<X>BinaryNames()` from the module that owns the binaries so all three read one list; without the UI entry a path override is reachable only by hand-editing `decorated-pi.json`.
+2. A binary needs all three hooks up: `resolveDependency(name)` at the call site, the name in `listDependencyViewNames([...])` in `ui/module-settings.ts` — the row list *and* `summaryForDependencies()` — and `sk.declareMissing({ name, module, hint })` in `index.ts`. Export a `list<X>BinaryNames()` from the module that owns the binaries so all three read one list; without the UI entry a path override is reachable only by hand-editing `decorated-pi/config.json`.
 3. An npm package goes into `dependencies`. A lockfile whose `resolved` URLs name another registry needs the checked-in `.npmrc` (`allow-remote=all`), or npm 12 aborts `npm ci` with `EALLOWREMOTE` before installing anything.
 
 ## Test

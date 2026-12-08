@@ -22,7 +22,7 @@ import {
 import { agentDirFile } from "./agent-dir.js";
 
 // Isolated by test/setup-agent-dir.ts — never the developer's real agent dir.
-const CONFIG_FILE = agentDirFile("decorated-pi.json");
+const CONFIG_FILE = agentDirFile("decorated-pi/config.json");
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Conditional loading logic
