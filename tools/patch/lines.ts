@@ -27,8 +27,21 @@ export interface RawSplice {
   normStart: number;
   /** Offset in the normalized content one past the matched text. */
   normEnd: number;
-  /** Verbatim replacement text (already normalized to \n). */
+  /** Replacement text in normalized (\n) form. Its line breaks are
+   *  converted to the line ending of the line the splice starts on. */
   newStr: string;
+}
+
+/** Line ending of the line containing `rawOffset` in the raw text: its own
+ *  LF or CRLF, or that of the line before for an unterminated last line. A
+ *  lone CR only counts in files without any LF (classic Mac line endings);
+ *  elsewhere it is more likely a control character inside a line. Mirrors
+ *  pi's native edit (`getLineEndingAt`). */
+export function lineEndingAtRawOffset(raw: string, rawOffset: number): string {
+  let lineFeed = raw.indexOf("\n", rawOffset);
+  if (lineFeed === -1) lineFeed = raw.lastIndexOf("\n", rawOffset);
+  if (lineFeed === -1) return raw.includes("\r") ? "\r" : "\n";
+  return raw[lineFeed - 1] === "\r" ? "\r\n" : "\n";
 }
 
 /** Map every index of the normalized content to its offset in rawContent.
@@ -46,8 +59,9 @@ export function buildNormToRawMap(raw: string, norm: string): Int32Array {
       const ch = norm.charCodeAt(ni);
       const rawCh = raw.charCodeAt(ri);
       if (ch === 10 /* \n */ && rawCh === 13 /* \r */) {
-        // raw had \r\n; advance past \r then \n
-        ri += 2;
+        // raw had \r\n (2 bytes) or a lone \r (1 byte): normalize folded
+        // both into one \n, so a lone \r must advance by 1 only.
+        ri += raw.charCodeAt(ri + 1) === 10 ? 2 : 1;
       } else {
         ri += 1;
       }
@@ -60,8 +74,8 @@ export function buildNormToRawMap(raw: string, norm: string): Int32Array {
 
 /** Rebuild the file on top of the original rawContent: untouched regions keep
  *  their original bytes (including CRLF / mixed endings), edited regions get
- *  the verbatim newStr the caller supplied. Splices must be sorted by
- *  normStart and non-overlapping. */
+ *  newStr with its line breaks converted to the ending of the line the splice
+ *  starts on. Splices must be sorted by normStart and non-overlapping. */
 export function spliceOntoRaw(rawContent: string, splices: RawSplice[]): string {
   if (splices.length === 0) return rawContent;
   const norm = normalizeLineEndings(rawContent);
@@ -72,7 +86,8 @@ export function spliceOntoRaw(rawContent: string, splices: RawSplice[]): string 
     const rawStart = map[s.normStart] ?? 0;
     const rawEnd = map[s.normEnd] ?? rawContent.length;
     if (rawStart > rawCursor) out += rawContent.substring(rawCursor, rawStart);
-    out += s.newStr;
+    const ending = lineEndingAtRawOffset(rawContent, rawStart);
+    out += ending === "\n" ? s.newStr : s.newStr.replaceAll("\n", ending);
     rawCursor = rawEnd;
   }
   if (rawCursor < rawContent.length) out += rawContent.substring(rawCursor);

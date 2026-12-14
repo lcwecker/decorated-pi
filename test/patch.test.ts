@@ -1990,16 +1990,17 @@ describe("patch line-ending preservation", () => {
     return fs.readFileSync(path.join(tmp, name));
   }
 
-  it("keeps CRLF on untouched lines, writes LF from new_str verbatim", async () => {
+  it("keeps CRLF on untouched lines, converts new_str breaks to the replaced line's ending", async () => {
     // CRLF file; the edit replaces a CRLF line with an LF-only new_str.
-    // Untouched lines must keep CRLF; the replaced line carries LF as given.
+    // Untouched lines keep CRLF; the replacement's breaks take the replaced
+    // line's CRLF so the file stays uniformly CRLF.
     writeBin("crlf.bin", Buffer.from("a\r\nb\r\nc\r\n", "latin1"));
     await applyPatch({
       path: "crlf.bin",
       edits: [{ old_str: "b", new_str: "B1\nB2" }],
     }, tmp);
     const out = readBin("crlf.bin").toString("latin1");
-    expect(out).toBe("a\r\nB1\nB2\r\nc\r\n");
+    expect(out).toBe("a\r\nB1\r\nB2\r\nc\r\n");
   });
 
   it("does not unify mixed line endings", async () => {
@@ -2020,6 +2021,45 @@ describe("patch line-ending preservation", () => {
     const raw = "x\r\ny\r\nz\r\n";
     const splices = [{ normStart: 2, normEnd: 3, newStr: "Y" }]; // "y" at norm offset 2
     expect(spliceOntoRaw(raw, splices)).toBe("x\r\nY\r\nz\r\n");
+  });
+
+  it("converts new_str breaks to LF line's ending in a mixed file", async () => {
+    // Mixed file: replaced line is LF, so its new breaks stay LF even though
+    // the surrounding unterminated line is CRLF.
+    writeBin("mix2.bin", Buffer.from("lf\ncrlf\r\nlf2\n", "latin1"));
+    await applyPatch({
+      path: "mix2.bin",
+      edits: [{ old_str: "lf2", new_str: "LF2a\nLF2b" }],
+    }, tmp);
+    const out = readBin("mix2.bin").toString("latin1");
+    expect(out).toBe("lf\ncrlf\r\nLF2a\nLF2b\n");
+  });
+
+  it("lineEndingAtRawOffset reads CRLF, LF and lone-CR lines", () => {
+    const { lineEndingAtRawOffset } = __patchCoreTest;
+    expect(lineEndingAtRawOffset("a\r\nb\n", 0)).toBe("\r\n");
+    expect(lineEndingAtRawOffset("a\r\nb\n", 3)).toBe("\n");
+    // Unterminated last line falls back to the previous line's ending.
+    expect(lineEndingAtRawOffset("a\r\nb", 3)).toBe("\r\n");
+    // Classic Mac lone-CR file has no LF at all.
+    expect(lineEndingAtRawOffset("a\rb\r", 2)).toBe("\r");
+  });
+
+  it("continues past the map offset for a second edit in a lone-CR file", async () => {
+    // Classic Mac file: two edits on separate lines. The second edit's raw
+    // offset comes from buildNormToRawMap, which used to skip 2 bytes per
+    // lone \r and land the second edit one line late.
+    writeBin("cr.bin", Buffer.from("a\rb\rc\r", "latin1"));
+    await applyPatch({
+      path: "cr.bin",
+      edits: [
+        { old_str: "a", new_str: "A" },
+        { old_str: "c", new_str: "C1\nC2" },
+      ],
+    }, tmp);
+    const out = readBin("cr.bin").toString("latin1");
+    // Untouched b keeps its lone CR; the replacement's break takes \r too.
+    expect(out).toBe("A\rb\rC1\rC2\r");
   });
 
   it("buildNormToRawMap maps LF offsets back to CRLF offsets", () => {
@@ -2294,21 +2334,54 @@ describe("patch tool description", () => {
     return definition;
   }
 
-  it("documents examples as valid JSON with an edits array", () => {
-    const description: string = getPatchDefinition().description;
-    const examples = description
-      .split("\n")
-      .map((l) => l.trim())
-      .filter((l) => l.startsWith("{"));
+  it("documents the edits example as valid JSON in the parameter description", () => {
+    // The full example lives on the `edits` parameter description now; the
+    // tool description stays short. What matters is the example parses as
+    // a one-edit array with string old_str/new_str.
+    const parameters = getPatchDefinition().parameters as any;
+    const desc: string = parameters.properties.edits.description;
+    const m = desc.match(/\[\{.*\}\]/);
+    expect(m).not.toBeNull();
+    const parsed = JSON.parse(m![0]);
+    expect(Array.isArray(parsed)).toBe(true);
+    expect(typeof parsed[0].old_str).toBe("string");
+    expect(typeof parsed[0].new_str).toBe("string");
+  });
 
-    expect(examples.length).toBeGreaterThan(0);
-    for (const example of examples) {
-      const parsed = JSON.parse(example);
-      expect(typeof parsed.path).toBe("string");
-      expect(Array.isArray(parsed.edits)).toBe(true);
-      expect(typeof parsed.edits[0].old_str).toBe("string");
-      expect(typeof parsed.edits[0].new_str).toBe("string");
+  it("declares an outputSchema for structured callers", () => {
+    const outputSchema = getPatchDefinition().outputSchema as any;
+    expect(outputSchema).toBeDefined();
+    expect(outputSchema.properties.ok.type).toBe("boolean");
+    expect(outputSchema.properties.modified.items.type).toBe("string");
+    expect(outputSchema.properties.diff).toBeUndefined();
+  });
+
+  it("returns structuredContent without the diff on the execute path", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "patch-exec-"));
+    try {
+      fs.writeFileSync(path.join(dir, "f.txt"), "hello\n");
+      const definition = getPatchDefinition();
+      const result = await definition.execute(
+        "call-1",
+        { path: "f.txt", edits: [{ old_str: "hello", new_str: "HELLO" }] },
+        undefined,
+        undefined,
+        { cwd: dir },
+      );
+      expect(result.structuredContent).toEqual({ ok: true, modified: ["f.txt"] });
+      expect(result.structuredContent.diff).toBeUndefined();
+      // The diff stays on the details channel for the TUI renderer.
+      expect(result.details.diff).toContain("+1 HELLO");
+      const { Value } = await import("typebox/value");
+      expect(Value.Check(definition.outputSchema, result.structuredContent)).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("keeps the tool description free of full JSON examples", () => {
+    const description: string = getPatchDefinition().description;
+    expect(description.split("\n").filter((l) => l.trim().startsWith("{")).length).toBe(0);
   });
 
   it("states that edits is always an array", () => {

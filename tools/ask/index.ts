@@ -10,18 +10,25 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import { AskComponent, type AskAnswer, type AskQuestion, type AskQuestionInput } from "../../ui/ask.js";
 
-const askQuestionSchema = Type.Object({
-  id: Type.String({ description: "Unique identifier for this question in the result." }),
-  type: Type.Optional(
-    Type.Union(
-      [Type.Literal("text"), Type.Literal("single"), Type.Literal("multi"), Type.Null()],
-      { description: "Send this on every question. text = free input, single = one option, multi = many options. A question that leaves it out and lists options is read as single, one without options as text." },
+const askQuestionSchema = Type.Object(
+  {
+    id: Type.String({ description: "Unique identifier for this question in the result." }),
+    type: Type.Optional(
+      Type.Union(
+        [Type.Literal("text"), Type.Literal("single"), Type.Literal("multi"), Type.Null()],
+        { description: "Send this on every question. text = free input, single = one option, multi = many options. A question that leaves it out and lists options is read as single, one without options as text." },
+      ),
     ),
-  ),
-  question: Type.String({ description: "Question text shown to the user." }),
-  options: Type.Optional(Type.Array(Type.String(), { description: "Options for single or multi choice. Each option MUST be a plain string (not an object). Example: [\"选项A\", \"选项B\", \"选项C\"]. The user picks by index; do NOT pass {id,text} objects." })),
-  default: Type.Optional(Type.String({ description: "Default answer. For multi, comma-separated values." })),
-});
+    question: Type.String({ description: "Question text shown to the user." }),
+    options: Type.Optional(Type.Array(Type.String(), { description: "Options for single or multi choice. Each option MUST be a plain string (not an object). Example: [\"选项A\", \"选项B\", \"选项C\"]. The user picks by index; do NOT pass {id,text} objects." })),
+    default: Type.Optional(Type.String({ description: "Default answer. For multi, comma-separated values." })),
+  },
+  // Closed object: a misnamed field (optionsChoice for options) fails schema
+  // validation here instead of being silently dropped and surfacing later as
+  // a missing-options error that points at the wrong thing. prepareArguments
+  // repairs the common misnamings before validation runs.
+  { additionalProperties: false },
+);
 
 /**
  * Fills in a missing `type`: options mean one choice, no options mean free
@@ -66,6 +73,57 @@ function formatAnswer(q: AskQuestion, value: string | string[]): string {
   return (value as string[]).join(", ");
 }
 
+/** Field names models reach for when they mean `options`. `prepareArguments`
+ *  maps them onto the real field before validation; anything else unknown
+ *  is kept so the closed schema rejects it by name. */
+const OPTION_ALIASES = ["optionsChoice", "choices", "optionsList"] as const;
+
+/** Repair the shapes models actually send, before schema validation runs:
+ *  an aliased options field, a lone string where an array belongs, and
+ *  {id,text} option objects flattened to their text. Unknown fields pass
+ *  through untouched so the schema can name them. */
+export function prepareAskArguments(args: unknown): any {
+  if (!args || typeof args !== "object") return args;
+  const questions = (args as any).questions;
+  if (!Array.isArray(questions)) return args;
+  const repaired = questions.map((q: any) => {
+    if (!q || typeof q !== "object" || Array.isArray(q)) return q;
+    const out: Record<string, unknown> = { ...q };
+    if (out.options === undefined) {
+      for (const alias of OPTION_ALIASES) {
+        if (out[alias] !== undefined) {
+          out.options = out[alias];
+          delete out[alias];
+          break;
+        }
+      }
+    }
+    if (typeof out.options === "string") out.options = [out.options];
+    if (Array.isArray(out.options)) {
+      out.options = out.options.map((o: any) =>
+        o && typeof o === "object" && !Array.isArray(o) && typeof o.text === "string" ? o.text : o,
+      );
+    }
+    return out;
+  });
+  return { ...args, questions: repaired };
+}
+
+/** Machine-readable result for codemode / MCP callers. */
+const AskOutputSchema = Type.Object({
+  ok: Type.Boolean(),
+  answers: Type.Array(
+    Type.Object(
+      {
+        id: Type.String(),
+        value: Type.Union([Type.String(), Type.Array(Type.String())]),
+      },
+      { additionalProperties: false },
+    ),
+  ),
+  cancelled: Type.Boolean(),
+});
+
 export function formatAnswers(questions: AskQuestion[], answers: { id: string; value: string | string[] }[]): string {
   const lines: string[] = [];
   for (const q of questions) {
@@ -85,26 +143,39 @@ export function registerAskTool(pi: ExtensionAPI): void {
     promptGuidelines: [
       "Before acting on a prompt, ensure you fully understand the user's intent — if ambiguous, ask clarifying questions using the ask tool.",
     ],
-    parameters: Type.Object({
-      questions: Type.Array(askQuestionSchema, {
-        minItems: 1,
-        // The example is what makes models send `type` — the schema marks it
-        // optional so an omission is still accepted, and a description alone
-        // does not carry the shape.
-        description: "Questions to ask. Send `type` on every question; a question with options needs one. Example: [{\"id\":\"scope\",\"type\":\"single\",\"question\":\"Which scope?\",\"options\":[\"local\",\"remote\"]}]. User navigates between them with Tab / Shift+Tab.",
-      }),
-    }),
+    parameters: Type.Object(
+      {
+        questions: Type.Array(askQuestionSchema, {
+          minItems: 1,
+          // The example is what makes models send `type` — the schema marks it
+          // optional so an omission is still accepted, and a description alone
+          // does not carry the shape.
+          description: "Questions to ask. Send `type` on every question; a question with options needs one. Example: [{\"id\":\"scope\",\"type\":\"single\",\"question\":\"Which scope?\",\"options\":[\"local\",\"remote\"]}]. User navigates between them with Tab / Shift+Tab.",
+        }),
+      },
+      { additionalProperties: false },
+    ),
+    outputSchema: AskOutputSchema,
+    prepareArguments: prepareAskArguments,
     execute: async (_id, params, _signal, _update, ctx: ExtensionContext) => {
+      // structuredContent is typed as JsonValue; the AskAnswer[]/details
+      // shapes carry no index signature, so cast at the boundary.
+      const asJson = (v: unknown) => v as never;
       const questions = normalizeQuestions(params.questions);
       const inferredTypeIds = params.questions.filter(hasNoType).map((q: AskQuestionInput) => q.id);
 
-      // Validate options for single/multi.
+      // Validate options for single/multi. The received-field list names
+      // what actually arrived, so a misnamed options field is fixable in
+      // one round trip instead of reading as a plain missing field.
       for (const q of questions) {
         if ((q.type === "single" || q.type === "multi") && (!q.options || q.options.length === 0)) {
+          const raw = (params.questions as any[]).find((r: any) => r?.id === q.id);
+          const received = raw && typeof raw === "object" ? Object.keys(raw).join(", ") : "";
           return {
-            content: [{ type: "text", text: `Question "${q.id}" (${q.type}) requires at least one option.` }],
+            content: [{ type: "text", text: `Question "${q.id}" (${q.type}) requires at least one option.${received ? ` Received fields: ${received}.` : ""}` }],
             isError: true,
-            details: {},
+            details: { ok: false, answers: [], cancelled: false, error: { kind: "missing_options", questionId: q.id, receivedFields: received } },
+            structuredContent: asJson({ ok: false, answers: [], cancelled: false }),
           };
         }
       }
@@ -113,7 +184,8 @@ export function registerAskTool(pi: ExtensionAPI): void {
         return {
           content: [{ type: "text", text: "ask tool requires an interactive UI session." }],
           isError: true,
-          details: {},
+          details: { ok: false, answers: [], cancelled: false, error: { kind: "no_ui" } },
+          structuredContent: asJson({ ok: false, answers: [], cancelled: false }),
         };
       }
 
@@ -129,13 +201,15 @@ export function registerAskTool(pi: ExtensionAPI): void {
         return {
           content: [{ type: "text", text: "User cancelled the questions." }],
           isError: false,
-          details: { cancelled: true },
+          details: { ok: true, cancelled: true, answers: [] },
+          structuredContent: asJson({ ok: true, answers: [], cancelled: true }),
         };
       }
 
       return {
         content: [{ type: "text", text: formatAnswers(questions, answers) + inferredTypeNote(questions, inferredTypeIds) }],
-        details: { answers },
+        details: { ok: true, answers },
+        structuredContent: asJson({ ok: true, answers, cancelled: false }),
       };
     },
   });

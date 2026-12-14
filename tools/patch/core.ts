@@ -41,6 +41,7 @@ import { locateEdit, type LocateEditResult } from "./locate.js";
 import {
   buildLineOffsets,
   buildNormToRawMap,
+  lineEndingAtRawOffset,
   charOffsetToLine,
   CONTEXT_LINES,
   extractLineRange,
@@ -409,17 +410,17 @@ export async function computePatchPreview(
 
       const enc = detectFileEncoding(absPath);
       const rawContent = readFileDecoded(absPath, enc);
-    const lineOffsets = buildLineOffsets(rawContent);
-    const totalLines = lineOffsets.length - 1;
-    let content = normalizeLineEndings(rawContent);
-    // Snapshot the original (pre-edit) content for diff display. The
-    // `content` variable below is mutated in-place as edits are applied,
-    // but the TUI diff should show the ORIGINAL lines (not the post-edit
-    // content) so leading whitespace is preserved correctly.
-    const originalContent = content;
-    const allReplacements: ReplacementInfo[] = [];
-    const neededRanges: LineRange[] = [];
-    let cumulativeOffset = 0;
+      let content = normalizeLineEndings(rawContent);
+      const lineOffsets = buildLineOffsets(content);
+      const totalLines = lineOffsets.length - 1;
+      // Snapshot the original (pre-edit) content for diff display. The
+      // `content` variable below is mutated in-place as edits are applied,
+      // but the TUI diff should show the ORIGINAL lines (not the post-edit
+      // content) so leading whitespace is preserved correctly.
+      const originalContent = content;
+      const allReplacements: ReplacementInfo[] = [];
+      const neededRanges: LineRange[] = [];
+      let cumulativeOffset = 0;
 
       for (const edit of patch.edits) {
         if (!edit.old_str) continue;
@@ -511,6 +512,7 @@ export const __patchCoreTest = {
   truncate,
   collapseSequentialReplacements,
   generateReplacementDiff,
+  lineEndingAtRawOffset,
   spliceOntoRaw,
   buildNormToRawMap,
 };

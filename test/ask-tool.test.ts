@@ -9,7 +9,7 @@
 
 import { describe, it, expect, vi } from "vitest";
 import { Value } from "typebox/value";
-import { formatAnswers, inferredTypeNote, normalizeQuestions, registerAskTool } from "../tools/ask/index.js";
+import { formatAnswers, inferredTypeNote, normalizeQuestions, prepareAskArguments, registerAskTool } from "../tools/ask/index.js";
 
 const single = { id: "q1", type: "single" as const, question: "Which environment?", options: ["staging", "prod"] };
 const multi = { id: "q2", type: "multi" as const, question: "Which checks?", options: ["lint", "tests", "types"] };
@@ -47,7 +47,8 @@ describe("ask tool — wizard path", () => {
       expect(ctx.ui.custom).toHaveBeenCalledTimes(1);
       expect(fetchSpy).not.toHaveBeenCalled();
       expect(result.content[0].text).toBe("Which environment?: staging");
-      expect(result.details).toEqual({ answers: [{ id: "q1", value: "staging" }] });
+      expect(result.details).toEqual({ ok: true, answers: [{ id: "q1", value: "staging" }] });
+      expect(result.structuredContent).toEqual({ ok: true, answers: [{ id: "q1", value: "staging" }], cancelled: false });
     } finally {
       vi.unstubAllGlobals();
     }
@@ -76,7 +77,8 @@ describe("ask tool — wizard path", () => {
 
     expect(result.isError).toBe(false);
     expect(result.content[0].text).toContain("cancelled");
-    expect(result.details).toEqual({ cancelled: true });
+    expect(result.details).toEqual({ ok: true, cancelled: true, answers: [] });
+    expect(result.structuredContent).toEqual({ ok: true, answers: [], cancelled: true });
   });
 
   it("refuses to run without a UI", async () => {
@@ -129,6 +131,39 @@ describe("ask tool — wizard path", () => {
     expect(result.content[0].text).toContain('Note: no `type` given; q1 read as one choice');
   });
 
+  it("names the received fields when a choice question lacks options", async () => {
+    const ctx = meCtx([]);
+    const raw = { id: "q1", type: "single", question: "Which one?", optionsChoice: "x" };
+    const result = await captureTool().execute("1", { questions: [raw] }, undefined, undefined, ctx);
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("Received fields: id, type, question, optionsChoice");
+    expect(result.details).toEqual({
+      ok: false,
+      answers: [],
+      cancelled: false,
+      error: { kind: "missing_options", questionId: "q1", receivedFields: "id, type, question, optionsChoice" },
+    });
+    expect(result.structuredContent).toEqual({ ok: false, answers: [], cancelled: false });
+  });
+
+  it("repairs an aliased options field through the full prepare→validate→execute path", async () => {
+    // The missing_options case above calls execute directly, bypassing
+    // prepareArguments. Through the real pipeline pi runs prepareArguments
+    // before validation, so the aliased field is repaired first and the
+    // wizard opens instead of erroring.
+    const tool = captureTool();
+    const raw = { id: "q1", type: "single", question: "Pick?", optionsChoice: ["a", "b"] };
+    const prepared = tool.prepareArguments({ questions: [raw] });
+    expect(Value.Check(tool.parameters, prepared)).toBe(true);
+
+    const ctx = meCtx([{ id: "q1", value: "a" }]);
+    const result = await tool.execute("1", prepared, undefined, undefined, ctx);
+    expect(ctx.ui.custom).toHaveBeenCalledTimes(1);
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).toEqual({ ok: true, answers: [{ id: "q1", value: "a" }], cancelled: false });
+    expect(Value.Check(tool.outputSchema, result.structuredContent)).toBe(true);
+  });
+
   it("rejects a choice question with no options before opening the wizard", async () => {
     const ctx = meCtx([]);
     const noOptions = { id: "q1", type: "single", question: "Which one?" };
@@ -137,6 +172,45 @@ describe("ask tool — wizard path", () => {
     expect(ctx.ui.custom).not.toHaveBeenCalled();
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain("requires at least one option");
+  });
+});
+
+describe("prepareAskArguments", () => {
+  it("maps aliased options fields onto options", () => {
+    const out = prepareAskArguments({ questions: [{ id: "q1", type: "single", question: "Pick?", optionsChoice: ["a", "b"] }] });
+    expect(out.questions[0].options).toEqual(["a", "b"]);
+    expect(out.questions[0].optionsChoice).toBeUndefined();
+  });
+
+  it("wraps a lone string options value and flattens {id,text} objects", () => {
+    const lone = prepareAskArguments({ questions: [{ id: "q1", question: "Pick?", options: "only" }] });
+    expect(lone.questions[0].options).toEqual(["only"]);
+    const objs = prepareAskArguments({ questions: [{ id: "q1", question: "Pick?", options: [{ id: "a", text: "Alpha" }, "beta"] }] });
+    expect(objs.questions[0].options).toEqual(["Alpha", "beta"]);
+  });
+
+  it("leaves unknown fields for the closed schema to name", () => {
+    const out = prepareAskArguments({ questions: [{ id: "q1", question: "Pick?", bogus: 1 }] });
+    expect(out.questions[0].bogus).toBe(1);
+  });
+});
+
+describe("ask schema", () => {
+  it("closes both objects so a misnamed field fails validation", () => {
+    const tool = captureTool();
+    expect(Value.Check(tool.parameters, { questions: [{ id: "q1", type: "single", question: "Pick?", options: ["a"] }] })).toBe(true);
+    expect(Value.Check(tool.parameters, { questions: [{ id: "q1", type: "single", question: "Pick?", optionsChoice: ["a"] }] })).toBe(false);
+    expect(Value.Check(tool.parameters, { questions: [{ id: "q1", question: "Pick?" }], extra: 1 })).toBe(false);
+    // After repair the aliased shape validates.
+    const repaired = prepareAskArguments({ questions: [{ id: "q1", type: "single", question: "Pick?", optionsChoice: ["a"] }] });
+    expect(Value.Check(tool.parameters, repaired)).toBe(true);
+  });
+
+  it("declares an outputSchema", () => {
+    const tool = captureTool();
+    expect(tool.outputSchema).toBeDefined();
+    expect(tool.outputSchema.properties.ok.type).toBe("boolean");
+    expect(tool.outputSchema.properties.cancelled.type).toBe("boolean");
   });
 });
 

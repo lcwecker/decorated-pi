@@ -44,8 +44,17 @@ const PatchSchema = Type.Object({
     // endpoint would reject every patch request. An empty array reaches the
     // apply path and is named there instead (EMPTY_EDITS_HINT).
     description:
-      "Array of edit objects applied sequentially — always an array, even for a single edit. Each edit does exact string replacement with optional anchor. Must be a real JSON array, not a string containing JSON.",
+      'Array of edit objects applied sequentially — always an array, even for a single edit. Never a string containing JSON. Example: [{"old_str":"return 1","new_str":"return 42"}].',
   }),
+});
+
+/** Machine-readable result for codemode / MCP callers. The model still
+ *  receives the token-cheap "Success" text; the diff stays in `details`
+ *  for the TUI renderer, so programmatic callers get the modified list
+ *  without paying for the full diff. */
+const PatchOutputSchema = Type.Object({
+  ok: Type.Boolean(),
+  modified: Type.Array(Type.String()),
 });
 
 function fixJsonNewlines(str: string): string {
@@ -364,11 +373,6 @@ export function registerPatchTool(pi: ExtensionAPI): void {
         'Arguments are JSON. "edits" is ALWAYS an array of edit objects — also for a single edit.',
         'Never send "edits" as a string containing JSON.',
         "",
-        "Examples (valid JSON):",
-        '  {"path": "src/foo.ts", "edits": [{"old_str": "return 1", "new_str": "return 42"}]}',
-        '  {"path": "src/foo.ts", "edits": [{"anchor": "function bar() {", "old_str": "return x", "new_str": "return x + 1"}]}',
-        '  {"path": "src/foo.ts", "edits": [{"anchor": "function init() {", "old_str": "const DEBUG = true;", "new_str": "const DEBUG = false;"}, {"old_str": "log(\\"debug\\");", "new_str": "// debug disabled"}]}',
-        "",
         "Anchor (optional): narrows old_str search to lines after a unique marker.",
         "  Code: use the enclosing definition — function/class/struct/method signature.",
         '  e.g. "function handleClick() {" or "class UserService {" or "struct Config {".',
@@ -382,6 +386,7 @@ export function registerPatchTool(pi: ExtensionAPI): void {
         "patch is the only way to edit an existing file: do not edit through bash, sed, a python script or write. write creates a new file.",
       ],
       parameters: PatchSchema,
+      outputSchema: PatchOutputSchema,
       // Providers that support structured outputs constrain decoding to the
       // schema, so an edit without old_str cannot be emitted at all. Pi
       // converts the schema to the strict subset (optional `anchor` becomes
@@ -410,6 +415,7 @@ export function registerPatchTool(pi: ExtensionAPI): void {
         return {
           content: [{ type: "text", text: "Success" }],
           details: { diff },
+          structuredContent: { ok: true, modified: result.modified },
         };
       },
       renderCall(args: any, theme: any, context: any) {
