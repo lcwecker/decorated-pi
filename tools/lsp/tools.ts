@@ -33,16 +33,93 @@ import type { LspDocumentSymbol, LspLocation, LspTextEdit } from "./types.js";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 
+/** The four tools are one group in codemode's listing: the codemode section
+ *  shows this namespace in one line, and `api("lsp")` finds the group.
+ *  Tool names stay `lsp_<tool>` — these are direct tools declared to the
+ *  model, not a pending namespace, so no `<namespace>__<tool>` renaming and
+ *  no late registration is involved. */
+const LSP_NAMESPACE = {
+  name: "lsp",
+  description: "Language server navigation: definition, references, document symbols, rename.",
+} as const;
+
+const LocationRowSchema = Type.Object({
+  file: Type.String(),
+  line: Type.Number(),
+  character: Type.Number(),
+  source: Type.String(),
+  symbol: Type.Optional(Type.String()),
+  symbolStart: Type.Optional(Type.Number()),
+}, { additionalProperties: false });
+
+const SymbolRowSchema = Type.Object({
+  depth: Type.Number(),
+  name: Type.String(),
+  kind: Type.Number(),
+  line: Type.Number(),
+  character: Type.Number(),
+}, { additionalProperties: false });
+
+const ChangeRowSchema = Type.Object({
+  file: Type.String(),
+  line: Type.Number(),
+  character: Type.Number(),
+  before: Type.String(),
+  after: Type.String(),
+}, { additionalProperties: false });
+
+/** Machine-readable results for codemode / MCP callers. `content` stays the
+ *  model-facing text; scripts receive the structured rows the renderer
+ *  already walks in `details`, minus the error payload. */
+// Fields past `ok` are optional: an error result carries only `{ ok: false }`,
+// and a success carries the full row set. Row objects stay closed.
+const LocationOutputSchema = Type.Object({
+  ok: Type.Boolean(),
+  count: Type.Optional(Type.Number()),
+  total: Type.Optional(Type.Number()),
+  files: Type.Optional(Type.Number()),
+  omitted: Type.Optional(Type.Number()),
+  symbol: Type.Optional(Type.String()),
+  locations: Type.Optional(Type.Array(LocationRowSchema)),
+});
+const DocumentSymbolsOutputSchema = Type.Object({
+  ok: Type.Boolean(),
+  count: Type.Optional(Type.Number()),
+  top_level: Type.Optional(Type.Number()),
+  symbols: Type.Optional(Type.Array(SymbolRowSchema)),
+});
+const RenameOutputSchema = Type.Object({
+  ok: Type.Boolean(),
+  preview: Type.Optional(Type.Boolean()),
+  files: Type.Optional(Type.Number()),
+  edits: Type.Optional(Type.Number()),
+  newName: Type.Optional(Type.String()),
+  changes: Type.Optional(Type.Array(ChangeRowSchema)),
+});
+
 // ─── Helpers ───────────────────────────────────────────────────────────────
 
-type ToolResult = { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown> };
+type ToolResult = {
+  content: Array<{ type: "text"; text: string }>;
+  details: Record<string, unknown>;
+  structuredContent?: never;
+  isError?: boolean;
+};
 
-function ok(text: string, details: Record<string, unknown> = {}): ToolResult {
-  return { content: [{ type: "text" as const, text }], details };
+/** structuredContent is typed as JsonValue; cast at the boundary. */
+const asJson = (v: unknown) => v as never;
+
+function ok(text: string, details: Record<string, unknown> = {}, structured?: unknown): ToolResult {
+  return { content: [{ type: "text" as const, text }], details, structuredContent: asJson(structured ?? details) };
 }
 
 function err(details: any): ToolResult {
-  return ok(formatToolError(details), { ok: false, error: details });
+  return {
+    content: [{ type: "text" as const, text: formatToolError(details) }],
+    details: { ok: false, error: details },
+    isError: true,
+    structuredContent: asJson({ ok: false }),
+  };
 }
 
 /** Locations → rows → the tool reply.
@@ -174,6 +251,8 @@ export function registerLspTools(pi: ExtensionAPI, manager: LspServerManager): v
   // ── lsp_definition ─────────────────────────────────────────────────────
   pi.registerTool({
     name: "lsp_definition",
+    namespace: LSP_NAMESPACE,
+    outputSchema: LocationOutputSchema,
     label: "LSP: definition",
     description: "Find where a symbol is defined, resolved by the language server. Pass a one-based line and character from the file.",
     promptSnippet: "Resolve a symbol's definition through the language server",
@@ -207,6 +286,8 @@ export function registerLspTools(pi: ExtensionAPI, manager: LspServerManager): v
   // ── lsp_references ─────────────────────────────────────────────────────
   pi.registerTool({
     name: "lsp_references",
+    namespace: LSP_NAMESPACE,
+    outputSchema: LocationOutputSchema,
     label: "LSP: references",
     description: "List every reference to a symbol, resolved by the language server. Pass a one-based line and character from the file.",
     promptSnippet: "Find all references to a symbol through the language server",
@@ -254,6 +335,8 @@ export function registerLspTools(pi: ExtensionAPI, manager: LspServerManager): v
   // ── lsp_document_symbols ───────────────────────────────────────────────
   pi.registerTool({
     name: "lsp_document_symbols",
+    namespace: LSP_NAMESPACE,
+    outputSchema: DocumentSymbolsOutputSchema,
     label: "LSP: document symbols",
     description: "Outline a file's symbols (classes, functions, properties) with their positions, as the language server sees them.",
     promptSnippet: "Outline a file's symbols through the language server",
@@ -287,6 +370,8 @@ export function registerLspTools(pi: ExtensionAPI, manager: LspServerManager): v
   // ── lsp_rename ─────────────────────────────────────────────────────────
   pi.registerTool({
     name: "lsp_rename",
+    namespace: LSP_NAMESPACE,
+    outputSchema: RenameOutputSchema,
     label: "LSP: rename",
     description: [
       "Rename a symbol across the workspace using the language server, then write the result to disk.",
@@ -325,7 +410,7 @@ export function registerLspTools(pi: ExtensionAPI, manager: LspServerManager): v
         if (files.length === 0) {
           return ok(
             `${params.path}: no rename edits at ${params.line}:${params.character} — that position holds no renamable symbol.`,
-            { ok: true, files: 0, edits: 0 },
+            { ok: true, files: 0, edits: 0, changes: [] },
           );
         }
 
@@ -336,6 +421,7 @@ export function registerLspTools(pi: ExtensionAPI, manager: LspServerManager): v
           return ok(
             `Rename to "${params.new_name}" was not applied: ${foreign.length} target(s) are not local files.\n${foreign.join("\n")}`,
             { ok: false, files: 0, edits: 0, foreign },
+            { ok: false, files: 0, edits: 0, changes: [] },
           );
         }
 
@@ -359,7 +445,7 @@ export function registerLspTools(pi: ExtensionAPI, manager: LspServerManager): v
           const reason = error instanceof Error ? error.message : String(error);
           return ok(
             `Rename to "${params.new_name}" was not applied: ${reason}\nNo file was written.`,
-            { ok: false, files: 0, edits: 0 },
+            { ok: false, files: 0, edits: 0, changes: [] },
           );
         }
 

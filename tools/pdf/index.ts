@@ -31,6 +31,26 @@ const readPdfParams = Type.Object({
   ),
 });
 
+/** Machine-readable result for codemode / MCP callers. The model still
+ *  receives the text layer on the `content` channel; the structured value
+ *  carries the document's page count and, for a local read, the image files
+ *  written to disk, so a script can `read` one without parsing the header. */
+const ReadPdfOutputSchema = Type.Object({
+  ok: Type.Boolean(),
+  pageCount: Type.Optional(Type.Number()),
+  local: Type.Optional(Type.Boolean()),
+  pdfModel: Type.Optional(Type.String()),
+  imagesDir: Type.Optional(Type.String()),
+  images: Type.Array(
+    Type.Object({
+      page: Type.Number(),
+      path: Type.String(),
+      width: Type.Number(),
+      height: Type.Number(),
+    }, { additionalProperties: false }),
+  ),
+});
+
 const readPdfDescription =
   `Read a PDF file's contents. Use this for .pdf paths — \`read\` returns their raw bytes. `
   + `The text layer is read directly; images embedded in the document are written to disk and referenced as `
@@ -77,6 +97,7 @@ export function registerPdfReaderTools(pi: ExtensionAPI): void {
     description: readPdfDescription,
     promptSnippet: "Read a PDF's text and images, or one page window of it",
     parameters: readPdfParams,
+    outputSchema: ReadPdfOutputSchema,
     renderResult: renderToolTextResult,
     execute: async (_toolCallId, params, signal, onUpdate, ctx) => {
       const filePath = params.path;
@@ -107,6 +128,23 @@ export function registerPdfReaderTools(pi: ExtensionAPI): void {
           : undefined;
         return {
           content: [{ type: "text" as const, text: result.text }],
+          structuredContent: {
+            ok: true,
+            pageCount: result.pageCount,
+            local: result.local !== undefined,
+            ...(result.pdfModel ? { pdfModel: result.pdfModel } : {}),
+            ...(result.local
+              ? {
+                  imagesDir: result.local.imagesDir,
+                  images: result.local.images.map((image) => ({
+                    page: image.page,
+                    path: image.path,
+                    width: image.width,
+                    height: image.height,
+                  })),
+                }
+              : { images: [] }),
+          } as never,
           details: {
             pageCount: result.pageCount,
             ...(result.pdfModel ? { pdfModel: result.pdfModel } : {}),
@@ -123,6 +161,7 @@ export function registerPdfReaderTools(pi: ExtensionAPI): void {
           content: [{ type: "text" as const, text: `Cannot read PDF '${filePath}': ${message}` }],
           isError: true,
           details: {},
+          structuredContent: { ok: false } as never,
         };
       }
     },

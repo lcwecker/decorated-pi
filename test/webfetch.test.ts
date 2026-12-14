@@ -311,6 +311,7 @@ describe("webfetch tool — local path", () => {
     expect(requests).toHaveLength(1);
     expect(result.isError).toBe(false);
     expect(result.details.source).toBe("local");
+    expect(result.structuredContent).toMatchObject({ ok: true, source: "local", format: "markdown", attempted: [] });
     expect(result.content[0].text).toContain("# Heading");
   });
 
@@ -361,6 +362,8 @@ describe("webfetch tool — fallback chain", () => {
     expect(requests[1].mcpTool).toBe("extract");
     expect(result.isError).toBe(false);
     expect(result.details.source).toBe("anysearch extract");
+    expect(result.structuredContent).toMatchObject({ ok: true, source: "anysearch extract", format: "markdown" });
+    expect(result.structuredContent.attempted).toEqual([{ source: "local", error: "HTTP 403 (blocked)" }]);
     expect(result.content[0].text).toContain("# Doc");
     expect(result.content[0].text).toContain("Body via AnySearch");
     expect(result.content[0].text).toContain("local: HTTP 403 (blocked)");

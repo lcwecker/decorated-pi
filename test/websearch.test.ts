@@ -167,6 +167,7 @@ describe("AnySearch provider", () => {
     expect(calls[0].tool).toBe("search");
     expect(calls[0].args).toMatchObject({ query: "kubernetes 1.34", max_results: 8 });
     expect(result.details.provider).toBe("anysearch");
+    expect(result.structuredContent).toEqual({ ok: true, provider: "anysearch", attempted: [] });
     // The provider's own header is left as it arrives.
     expect(result.content[0].text).toContain("## Search Results (2 results, 1514ms)");
     expect(result.content[0].text).toContain("### 1. Thing");
@@ -343,6 +344,15 @@ describe("fallback chain", () => {
     expect(calls).toHaveLength(3);
     expect(result.isError).toBe(true);
     expect(result.details.attempted.map((a: any) => a.provider)).toEqual(["anysearch", "exa", "parallel"]);
+    expect(result.structuredContent).toMatchObject({
+      ok: false,
+      attempted: [
+        { provider: "anysearch", error: "HTTP 500: nope" },
+        { provider: "exa", error: "HTTP 500: nope" },
+        { provider: "parallel", error: "HTTP 500: nope" },
+      ],
+    });
+    expect(result.structuredContent.provider).toBeUndefined();
   });
 
   it("skips a backend that cannot honour the request and reports it", async () => {

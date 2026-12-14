@@ -128,6 +128,20 @@ function noteFallback(attempted: Array<{ provider: string; error?: string }>, wi
   return `(fell back to ${providerByName(winner as WebSearchProviderName).label} — ${skipped})\n\n`;
 }
 
+/** Machine-readable result for codemode / MCP callers. `content` stays the
+ *  model-facing search text; scripts receive the winning backend and the
+ *  backends that were skipped or failed. */
+const WebSearchOutputSchema = Type.Object({
+  ok: Type.Boolean(),
+  provider: Type.Optional(Type.String()),
+  attempted: Type.Array(
+    Type.Object({
+      provider: Type.String(),
+      error: Type.Optional(Type.String()),
+    }, { additionalProperties: false }),
+  ),
+});
+
 export function registerWebSearchTool(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "websearch",
@@ -141,6 +155,7 @@ export function registerWebSearchTool(pi: ExtensionAPI): void {
       "Use search results as pointers, then webfetch or read the specific page when the snippet is not enough to answer.",
     ],
     parameters: webSearchParams,
+    outputSchema: WebSearchOutputSchema,
     renderResult: renderToolTextResult,
     execute: async (_id, params, signal, _update, ctx: ExtensionContext) => {
       const query: WebSearchQuery = {
@@ -183,6 +198,7 @@ export function registerWebSearchTool(pi: ExtensionAPI): void {
             content: [{ type: "text", text: capOutput(noteFallback(attempted, provider.name) + text) }],
             isError: false,
             details: { provider: provider.name, attempted, ...(outcome.meta ?? {}) },
+            structuredContent: { ok: true, provider: provider.name, attempted } as never,
           };
         } catch (err) {
           if (signal?.aborted) throw err;
@@ -195,6 +211,7 @@ export function registerWebSearchTool(pi: ExtensionAPI): void {
         content: [{ type: "text", text: `websearch failed — ${reasons || "no provider available"}` }],
         isError: true,
         details: { attempted },
+        structuredContent: { ok: false, attempted } as never,
       };
     },
   });

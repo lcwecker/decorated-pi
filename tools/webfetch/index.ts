@@ -18,6 +18,22 @@ import { MAX_TIMEOUT_MS, fetchLocal, type FetchFormat } from "./local.js";
 import { fetchViaAnySearch, fetchViaJina } from "./remote.js";
 import { isPrivateHost, parseTarget, redactUrl } from "./target.js";
 
+/** Machine-readable result for codemode / MCP callers. `content` stays the
+ *  model-facing page text; scripts receive where the bytes came from. */
+const WebFetchOutputSchema = Type.Object({
+  ok: Type.Boolean(),
+  source: Type.Optional(Type.String()),
+  mime: Type.Optional(Type.String()),
+  bytes: Type.Optional(Type.Number()),
+  format: Type.Optional(Type.String()),
+  attempted: Type.Array(
+    Type.Object({
+      source: Type.String(),
+      error: Type.Optional(Type.String()),
+    }, { additionalProperties: false }),
+  ),
+});
+
 /** Model-facing cap: a fetched page is a reference, not the whole context window. */
 const MAX_OUTPUT_CHARS = 30_000;
 const REMOTE_TIMEOUT_MS = 30_000;
@@ -85,6 +101,7 @@ export function registerWebFetchTool(pi: ExtensionAPI): void {
       "Use format text when only the prose matters and context is tight; markdown keeps links and code fences.",
     ],
     parameters: webFetchParams,
+    outputSchema: WebFetchOutputSchema,
     renderResult: renderToolTextResult,
     execute: async (_id, params, signal, _update, ctx: ExtensionContext) => {
       const format: FetchFormat = params.format ?? "markdown";
@@ -101,6 +118,7 @@ export function registerWebFetchTool(pi: ExtensionAPI): void {
           content: [{ type: "text", text: `webfetch refused ${redactUrl(params.url)} — ${target.reason}` }],
           isError: true,
           details: { attempted },
+          structuredContent: { ok: false, attempted } as never,
         };
       }
       const internal = isPrivateHost(target.url.hostname);
@@ -113,6 +131,14 @@ export function registerWebFetchTool(pi: ExtensionAPI): void {
 
       if (local.ok) {
         const details = { source: "local", mime: local.mime, bytes: local.bytes, format };
+        const structuredContent = {
+          ok: true,
+          source: "local",
+          ...(local.mime !== undefined ? { mime: local.mime } : {}),
+          ...(local.bytes !== undefined ? { bytes: local.bytes } : {}),
+          format,
+          attempted: [],
+        } as never;
         if (local.image) {
           const note = `Fetched image (${local.image.mimeType}).`;
           const content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }> = [
@@ -123,12 +149,13 @@ export function registerWebFetchTool(pi: ExtensionAPI): void {
           } else {
             content[0] = { type: "text", text: `${note} The active model has no image input, so it was not attached.` };
           }
-          return { content, isError: false, details };
+          return { content, isError: false, details, structuredContent };
         }
         return {
           content: [{ type: "text", text: capOutput(describeEmptyBody(local.text ?? "", local.mime ?? "")) }],
           isError: false,
           details,
+          structuredContent,
         };
       }
 
@@ -155,6 +182,7 @@ export function registerWebFetchTool(pi: ExtensionAPI): void {
               ],
               isError: false,
               details: { source: backend.source, format, attempted },
+              structuredContent: { ok: true, source: backend.source, format, attempted } as never,
             };
           } catch (err) {
             if (signal?.aborted) throw err;
@@ -168,6 +196,7 @@ export function registerWebFetchTool(pi: ExtensionAPI): void {
         content: [{ type: "text", text: `webfetch failed for ${redactUrl(params.url)} — ${reasons}` }],
         isError: true,
         details: { attempted },
+        structuredContent: { ok: false, attempted } as never,
       };
     },
   });

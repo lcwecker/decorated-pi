@@ -124,6 +124,15 @@ describe("read_pdf without a document model", () => {
 
     expect(result.isError).toBeUndefined();
     expect(result.details).toMatchObject({ pageCount: 2, local: true, images: 2 });
+    expect(result.structuredContent).toMatchObject({
+      ok: true,
+      pageCount: 2,
+      local: true,
+      imagesDir: result.details.imagesDir,
+    });
+    expect(result.structuredContent.images).toHaveLength(2);
+    expect(result.structuredContent.images[0]).toMatchObject({ page: 1, width: 400, height: 300 });
+    expect(fs.existsSync(result.structuredContent.images[0].path)).toBe(true);
     expect(result.content[0].text).toContain("[no text layer in this PDF: 2 pages, the content is images]");
     expect(result.content[0].text).toContain("2 images from pages 1-2 in");
     expect(result.content[0].text).toMatch(/\[image: \/.*p001-1\.jpg \(400×300\)\]/);

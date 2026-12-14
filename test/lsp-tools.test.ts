@@ -72,6 +72,15 @@ describe("registerLspTools", () => {
     ]);
   });
 
+  it("declares the lsp namespace and an outputSchema on every tool", () => {
+    const tools = captureTools(mockManager({}));
+    for (const tool of Object.values(tools)) {
+      expect(tool.namespace?.name, `${tool.name} namespace`).toBe("lsp");
+      expect(tool.outputSchema, `${tool.name} outputSchema`).toBeDefined();
+      expect(tool.outputSchema.properties.ok.type).toBe("boolean");
+    }
+  });
+
   it("titles every call row with the tool's own name", () => {
     // The call row is the only place a reader maps a line of transcript back to
     // a tool; paraphrasing the name there lets the two drift apart.
@@ -105,6 +114,8 @@ describe("lsp_definition", () => {
     expect(definition).toHaveBeenCalledWith("file:///cwd/other.ts", { line: 2, character: 6 }, 30_000, controller.signal);
     expect(result.content[0].text).toBe("/cwd/a.ts:5:7");
     expect(result.details).toMatchObject({ ok: true, count: 1 });
+    expect(result.structuredContent).toMatchObject({ ok: true, count: 1, total: 1, files: 1, omitted: 0 });
+    expect(result.structuredContent.locations).toHaveLength(1);
   });
 
   it("explains an empty answer at the position asked about", async () => {
@@ -214,6 +225,8 @@ describe("lsp_rename", () => {
     expect(result.content[0].text).toContain('Renamed to "total": 2 edit(s) in 1 file(s).');
     expect(result.content[0].text).toContain(`${file} (2 edit(s))`);
     expect(result.details).toMatchObject({ ok: true, files: 1, edits: 2 });
+    expect(result.structuredContent).toMatchObject({ ok: true, files: 1, edits: 2, newName: "total" });
+    expect(result.structuredContent.changes).toHaveLength(2);
   });
 
   it("previews without writing when preview is set", async () => {
@@ -276,7 +289,10 @@ describe("lsp_rename", () => {
 
     expect(readFileSync(file, "utf-8")).toBe("const value = 1;\n");
     expect(result.content[0].text).toContain("not local files");
-    expect(result.details).toMatchObject({ ok: false, files: 0, edits: 0 });
+    expect(result.details).toMatchObject({ ok: false, files: 0, edits: 0, foreign: expect.any(Array) });
+    // `foreign` stays on the details channel; the structured value is the
+    // closed rename shape a script can switch on.
+    expect(result.structuredContent).toEqual({ ok: false, files: 0, edits: 0, changes: [] });
   });
 
   it("leaves the workspace intact when a target cannot be read", async () => {
