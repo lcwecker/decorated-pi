@@ -29,6 +29,7 @@ export class HttpStatusError extends Error {
   constructor(
     readonly status: number,
     readonly body: string,
+    readonly retryAfter?: string | null,
   ) {
     super(`HTTP ${status}${body ? `: ${body.slice(0, 200)}` : ""}`);
     this.name = "HttpStatusError";
@@ -36,8 +37,12 @@ export class HttpStatusError extends Error {
 }
 
 interface JsonRpcMessage {
-  result?: { content?: Array<{ type?: string; text?: string }> };
-  error?: { code?: number; message?: string };
+  result?: {
+    content?: Array<{ type?: string; text?: string }>;
+    structuredContent?: unknown;
+    isError?: boolean;
+  };
+  error?: { code?: number; message?: string; data?: unknown };
 }
 
 function parseMessage(raw: string): JsonRpcMessage | undefined {
@@ -55,9 +60,10 @@ export function parseJsonRpcMessage(body: string): JsonRpcMessage | undefined {
   const direct = parseMessage(body);
   if (direct) return direct;
   for (const line of body.split("\n")) {
-    if (!line.startsWith("data: ")) continue;
-    const parsed = parseMessage(line.slice(6));
-    if (parsed) return parsed;
+    if (!line.startsWith("data:")) continue;
+    const parsed = parseMessage(line.slice(5));
+    // A progress notification may precede the actual tools/call reply.
+    if (parsed?.result || parsed?.error) return parsed;
   }
   return undefined;
 }
@@ -75,19 +81,33 @@ function describeFetchError(err: unknown, timeoutMs: number): string {
   return describeNetworkError(err, timeoutMs);
 }
 
-/**
- * POST `tools/call` and return the text of the first text content part.
- *
- * Throws HttpStatusError on a non-2xx status, and a plain Error on a JSON-RPC
- * error, an unparsable body, a timeout or a size overrun. An aborted caller
- * signal rethrows the original abort so tool code can treat it as cancelled.
- */
+/** Keep machine-readable error codes available even when the accompanying
+ *  human-readable message just says that the operation failed. */
+export class ToolCallError extends Error {
+  constructor(message: string, readonly detail: unknown, readonly retryAfter?: string | null) {
+    super(message);
+    this.name = "ToolCallError";
+  }
+}
+
+/** Text-only convenience for callers such as webfetch. */
 export async function callJsonRpcTool(
   url: string,
   tool: string,
   args: unknown,
   options: JsonRpcCallOptions = {},
 ): Promise<string> {
+  return (await callJsonRpcResult(url, tool, args, options)).text;
+}
+
+/** POST tools/call. Both JSON-RPC errors and MCP tool errors can arrive on
+ *  successful HTTP responses. Keep provider-specific checks in the caller. */
+export async function callJsonRpcResult(
+  url: string,
+  tool: string,
+  args: unknown,
+  options: JsonRpcCallOptions = {},
+): Promise<{ text: string; payload: unknown; retryAfter: string | null }> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const signal = options.signal
     ? AbortSignal.any([options.signal, AbortSignal.timeout(timeoutMs)])
@@ -123,10 +143,24 @@ export async function callJsonRpcTool(
     throw new Error(describeFetchError(err, timeoutMs));
   }
 
-  if (!response.ok) throw new HttpStatusError(response.status, body);
+  const retryAfter = response.headers.get("retry-after");
+  if (!response.ok) throw new HttpStatusError(response.status, body, retryAfter);
 
   const message = parseJsonRpcMessage(body);
-  if (!message) throw new Error(`${tool}: unparsable response (${body.trim().slice(0, 120)})`);
-  if (message.error) throw new Error(`${tool}: ${message.error.message ?? "JSON-RPC error"}`);
-  return extractToolText(message);
+  if (!message) {
+    const notice = body.trim().slice(0, 500);
+    throw new ToolCallError(`${tool}: unparsable response (${notice.slice(0, 120)})`, notice, retryAfter);
+  }
+  if (message.error) {
+    throw new ToolCallError(`${tool}: ${message.error.message ?? "JSON-RPC error"}`, message.error, retryAfter);
+  }
+  const text = extractToolText(message);
+  // Some services put status fields directly on result, or send a bare
+  // application error in place of the JSON-RPC envelope.
+  const payload = message.result?.structuredContent ?? message.result ?? message;
+  if (message.result?.isError) {
+    const reason = text.trim().slice(0, 300) || "MCP tool error";
+    throw new ToolCallError(`${tool}: ${reason}`, payload, retryAfter);
+  }
+  return { text, payload, retryAfter };
 }

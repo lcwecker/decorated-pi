@@ -17,6 +17,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import { renderToolTextResult } from "../../utils/tool-output.js";
 import { anysearchProvider } from "./anysearch.js";
+import { searchCooldownMs } from "./client.js";
 import { exaProvider } from "./exa.js";
 import { parallelProvider } from "./parallel.js";
 import type { WebSearchProvider, WebSearchProviderName, WebSearchQuery } from "./types.js";
@@ -143,6 +144,10 @@ const WebSearchOutputSchema = Type.Object({
 });
 
 export function registerWebSearchTool(pi: ExtensionAPI): void {
+  // Keep at most one deadline per backend, local to this tool registration.
+  // A timestamp lets the next request retry after expiry without a timer.
+  const cooldowns = new Map<WebSearchProviderName, number>();
+
   pi.registerTool({
     name: "websearch",
     label: "Web search",
@@ -183,8 +188,14 @@ export function registerWebSearchTool(pi: ExtensionAPI): void {
       };
 
       for (const provider of chain) {
+        signal?.throwIfAborted();
         if (!provider.supports(query)) {
           attempted.push({ provider: provider.name, error: "cannot honour the requested filters" });
+          continue;
+        }
+        const remaining = (cooldowns.get(provider.name) ?? 0) - Date.now();
+        if (remaining > 0) {
+          attempted.push({ provider: provider.name, error: `quota/rate limit cooldown; retry in ${Math.ceil(remaining / 1000)}s` });
           continue;
         }
         try {
@@ -202,6 +213,8 @@ export function registerWebSearchTool(pi: ExtensionAPI): void {
           };
         } catch (err) {
           if (signal?.aborted) throw err;
+          const delay = searchCooldownMs(err);
+          if (delay > 0) cooldowns.set(provider.name, Date.now() + delay);
           attempted.push({ provider: provider.name, error: errorText(err) });
         }
       }

@@ -13,7 +13,7 @@
  * overrides or by editing the URL below.
  */
 
-import { callJsonRpcTool } from "../../utils/jsonrpc.js";
+import { callSearchTool } from "./client.js";
 import type { WebSearchContext, WebSearchOutcome, WebSearchProvider, WebSearchQuery } from "./types.js";
 
 export const EXA_URL =
@@ -86,10 +86,7 @@ export const exaProvider: WebSearchProvider = {
     if (typeof query.maxAgeHours === "number") args.maxAgeHours = query.maxAgeHours;
     if (query.searchQueries?.length) args.additionalQueries = query.searchQueries;
 
-    const raw = await callJsonRpcTool(EXA_URL, "web_search_advanced_exa", args, {
-      signal: ctx.signal,
-      timeoutMs: ctx.timeoutMs,
-    });
+    const raw = await callSearchTool(EXA_URL, "web_search_advanced_exa", args, ctx);
     return {
       text: renderExaResults(raw, query) ?? raw,
       meta: { tool: "web_search_advanced_exa" },

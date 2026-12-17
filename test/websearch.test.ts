@@ -23,11 +23,11 @@ interface RecordedCall {
   accept: string;
 }
 
-function mcpText(text: string): string {
+function mcpText(text: string, extra: Record<string, unknown> = {}): string {
   return `event: message\ndata: ${JSON.stringify({
     jsonrpc: "2.0",
     id: 1,
-    result: { content: [{ type: "text", text }] },
+    result: { content: [{ type: "text", text }], ...extra },
   })}\n`;
 }
 
@@ -60,8 +60,8 @@ const ctx = {
   model: { id: "gpt-5.5" },
 } as any;
 
-function run(params: Record<string, unknown>) {
-  return captureTool().execute("call-1", params, undefined, undefined, ctx);
+function run(params: Record<string, unknown>, tool = captureTool()) {
+  return tool.execute("call-1", params, undefined, undefined, ctx);
 }
 
 beforeEach(() => {
@@ -362,5 +362,134 @@ describe("fallback chain", () => {
     const result = await run({ query: "x", includeDomains: ["a.test"] });
     expect(calls.map((c) => c.url)).toEqual([EXA_URL]);
     expect(result.isError).toBe(true);
+  });
+});
+
+describe("application errors and provider cooldowns", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("skips a progress event and treats an MCP error as a failure on HTTP 200", async () => {
+    const tool = captureTool();
+    const calls = stubFetch(({ url }) => {
+      if (url === EXA_URL) return new Response(mcpText(exaPayload));
+      const progress = 'data: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n';
+      return new Response(progress + mcpText("Invalid request", { isError: true }));
+    });
+
+    const result = await run({ query: "a" }, tool);
+    expect(result.details.provider).toBe("exa");
+    expect(result.details.attempted[0].error).toContain("Invalid request");
+    // A bad request has no bearing on the next search.
+    await run({ query: "b" }, tool);
+    expect(calls.map((call) => call.url)).toEqual([ANYSEARCH_URL, EXA_URL, ANYSEARCH_URL, EXA_URL]);
+  });
+
+  it("falls through two HTTP 200 quota replies and retries each backend after its own deadline", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const tool = captureTool();
+    const calls = stubFetch(({ url }) => {
+      if (url === ANYSEARCH_URL) return new Response(mcpText("本月免费搜索额度已用完，请充值。"));
+      if (url === EXA_URL) return new Response(mcpText(JSON.stringify({ error: { code: "rate_limit_exceeded" } })));
+      return new Response(mcpText(JSON.stringify({ results: [{ title: "A hit" }] })));
+    });
+
+    const result = await run({ query: "a" }, tool);
+    expect(result.details.provider).toBe("parallel");
+    expect(result.details.attempted[0].error).toContain("额度已用完");
+    expect(result.details.attempted[1].error).toContain("rate_limit_exceeded");
+    expect(calls.map((call) => call.url)).toEqual([ANYSEARCH_URL, EXA_URL, PARALLEL_URL]);
+
+    const next = await run({ query: "b" }, tool);
+    expect(next.structuredContent.attempted[0].error).toContain("retry in 300s");
+    expect(next.structuredContent.attempted[1].error).toContain("retry in 60s");
+    expect(calls.slice(3).map((call) => call.url)).toEqual([PARALLEL_URL]);
+
+    vi.advanceTimersByTime(60_000);
+    await run({ query: "c" }, tool);
+    expect(calls.slice(4).map((call) => call.url)).toEqual([EXA_URL, PARALLEL_URL]);
+    vi.advanceTimersByTime(240_000);
+    await run({ query: "d" }, tool);
+    expect(calls.slice(6).map((call) => call.url)).toEqual([ANYSEARCH_URL, EXA_URL, PARALLEL_URL]);
+  });
+
+  it.each([
+    mcpText("Search failed", { structuredContent: { error: { code: "insufficient_quota" } } }),
+    mcpText("Not enough credits", { isError: true }),
+    mcpText("Upgrade required", { status: 402 }),
+    JSON.stringify({ status: 429, message: "Please retry later" }),
+    "Usage limit exceeded",
+    mcpText('{"status":402,"message":"Please upgrade"}'),
+    JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "Denied", data: { type: "quota_exhausted" } } }),
+  ])("keeps pinned requests on the requested backend during cooldown (%#)", async (body) => {
+    const tool = captureTool();
+    const calls = stubFetch(() => new Response(body));
+
+    const first = await run({ query: "x", provider: "exa" }, tool);
+    expect(first.isError).toBe(true);
+    const second = await run({ query: "y", includeDomains: ["docs.test"] }, tool);
+    expect(second.isError).toBe(true);
+    expect(second.content[0].text).toContain("exa: quota/rate limit cooldown");
+    expect(calls.map((call) => call.url)).toEqual([EXA_URL]);
+  });
+
+  it.each([
+    [429, "Slow down"],
+    [200, mcpText("Rate limit exceeded", { isError: true })],
+    [200, mcpText('{"error":{"code":"insufficient_quota"}}')],
+    [200, mcpText("额度不足")],
+  ] as const)("honours Retry-After on HTTP %i and scopes cooldowns to the registered tool (%#)", async (status, body) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const tool = captureTool();
+    const calls = stubFetch(() => new Response(body, { status, headers: { "Retry-After": "10" } }));
+    const query = { query: "a", provider: "parallel" };
+
+    await run(query, tool);
+    vi.advanceTimersByTime(9_000);
+    expect((await run(query, tool)).content[0].text).toContain("retry in 1s");
+    expect(calls).toHaveLength(1);
+    await run(query, captureTool());
+    expect(calls).toHaveLength(2);
+    vi.advanceTimersByTime(1_000);
+    await run(query, tool);
+    expect(calls).toHaveLength(3);
+  });
+
+  it("treats a zero-result heading as empty and keeps a mixed batch with real hits", async () => {
+    const tool = captureTool();
+    const empty = "## Query 1: quota exceeded\n## Search Results (0 results, 34ms)";
+    const batch = empty + "\n## Query 2: API limits\n## Search Results (1 result, 12ms)\n"
+      + "### 1. How to fix insufficient credits\n- **URL**: https://docs.test/";
+    stubFetch(({ url, tool }) => {
+      if (url === EXA_URL) return new Response(mcpText(exaPayload));
+      return new Response(mcpText(tool === "batch_search" ? batch : empty));
+    });
+
+    const first = await run({ query: "quota exceeded" }, tool);
+    expect(first.details.attempted).toEqual([{ provider: "anysearch", error: "no results" }]);
+    const next = await run({ query: "quota exceeded", searchQueries: ["API limits"] }, tool);
+    expect(next.details.provider).toBe("anysearch");
+    expect(next.content[0].text).toBe(batch);
+  });
+
+  it("keeps Markdown results with quota terms in the link title", async () => {
+    const hit = "1. [Quota exceeded guide](https://docs.test/)";
+    stubFetch(() => new Response(mcpText(hit)));
+    const result = await run({ query: "quota exceeded" });
+    expect(result.details.provider).toBe("anysearch");
+    expect(result.content[0].text).toBe(hit);
+  });
+
+  it("keeps articles about limits even when the title and body match quota notices", async () => {
+    const payload = { results: [{
+      title: "Quota exceeded", url: "https://docs.test/", text: "Too many requests", excerpts: ["余额不足"],
+    }] };
+    stubFetch(() => new Response(mcpText(JSON.stringify(payload))));
+    for (const provider of ["exa", "parallel"]) {
+      const result = await run({ query: "quota exceeded", provider });
+      expect(result.isError).toBe(false);
+      expect(result.content[0].text).toContain("Quota exceeded");
+    }
   });
 });

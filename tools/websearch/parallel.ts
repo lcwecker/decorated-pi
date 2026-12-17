@@ -11,7 +11,7 @@
  * tools/webfetch when the local fetch fails.
  */
 
-import { callJsonRpcTool } from "../../utils/jsonrpc.js";
+import { callSearchTool } from "./client.js";
 import type { WebSearchContext, WebSearchOutcome, WebSearchProvider, WebSearchQuery } from "./types.js";
 
 export const PARALLEL_URL = "https://search.parallel.ai/mcp";
@@ -72,10 +72,7 @@ export const parallelProvider: WebSearchProvider = {
     if (ctx.sessionId) args.session_id = ctx.sessionId;
     if (ctx.modelName) args.model_name = ctx.modelName;
 
-    const raw = await callJsonRpcTool(PARALLEL_URL, "web_search", args, {
-      signal: ctx.signal,
-      timeoutMs: ctx.timeoutMs,
-    });
+    const raw = await callSearchTool(PARALLEL_URL, "web_search", args, ctx);
     return { text: renderParallelResults(raw) ?? raw, meta: { tool: "web_search" } };
   },
 };

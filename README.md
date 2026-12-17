@@ -83,7 +83,9 @@ The model comes from `/dp-model` → PDF, falling back to the session's active m
 
 Two native tools, both keyless. Search runs through three hosted backends and falls over automatically; fetching reads the URL directly and only leaves the machine when a plain HTTP client cannot render the page.
 
-**`websearch`** — AnySearch → Exa → Parallel, first backend that returns results wins. A filter only one backend understands pins that backend, so `includeDomains` never lands somewhere it would be ignored.
+**`websearch`** — AnySearch → Exa → Parallel, first backend that returns results wins. An explicit `provider` or a backend-specific filter pins a single backend so the search honours the requested filters.
+
+A quota or rate-limit response, even over HTTP 200, advances to the next eligible backend. Later searches skip that backend for five minutes on exhausted credits or one minute on rate limiting. An HTTP `Retry-After` hint overrides those defaults (up to one hour). A pinned search reports the remaining wait. Cooldowns are in memory and reset on `/reload`.
 
 | Backend | Strength | Endpoint |
 | --- | --- | --- |

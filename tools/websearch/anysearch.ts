@@ -10,6 +10,7 @@
  */
 
 import { callJsonRpcTool } from "../../utils/jsonrpc.js";
+import { callSearchTool } from "./client.js";
 import type { WebSearchContext, WebSearchOutcome, WebSearchProvider, WebSearchQuery } from "./types.js";
 
 export const ANYSEARCH_URL = "https://api.anysearch.com/mcp";
@@ -43,16 +44,15 @@ export const anysearchProvider: WebSearchProvider = {
     typeof query.maxAgeHours !== "number",
   async search(query: WebSearchQuery, ctx: WebSearchContext): Promise<WebSearchOutcome> {
     const extra = query.searchQueries ?? [];
-    const options = { signal: ctx.signal, timeoutMs: ctx.timeoutMs };
 
     // Several phrasings for one intent → one batch call instead of N round trips.
     if (extra.length > 0) {
       const queries = [query.query, ...extra].slice(0, MAX_BATCH).map((text) => queryArgs(text, query));
-      const text = await callJsonRpcTool(ANYSEARCH_URL, "batch_search", { queries }, options);
+      const text = await callSearchTool(ANYSEARCH_URL, "batch_search", { queries }, ctx);
       return { text, meta: { tool: "batch_search", batch: queries.length } };
     }
 
-    const text = await callJsonRpcTool(ANYSEARCH_URL, "search", queryArgs(query.query, query), options);
+    const text = await callSearchTool(ANYSEARCH_URL, "search", queryArgs(query.query, query), ctx);
     return { text, meta: { tool: "search" } };
   },
 };
