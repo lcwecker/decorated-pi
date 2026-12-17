@@ -23,7 +23,7 @@ Multiple layers of token savings that compound across every session.
 **Auxiliary Models** — offloads heavy-but-dumb tasks to cheaper models so your primary model only pays for the hard work:
 
 - **Image Read Fallback** — detects image type via magic bytes, calls a configured vision-capable model, and injects the analysis text, so your main model never touches image tokens
-- **PDF Read** — reads PDFs with the configured model: a document of ten pages or fewer whole, a longer one in page ranges rendered to images, returning the extraction as text
+- **PDF Read** — reads the full PDF or selected pages with a PDF-capable model or a local text and image extractor
 - **Compact Model** — handles context compaction with a smaller model instead of burning main-model capacity, and carries the task on after an automatic compaction so the run does not stop early (a manual `/compact` does not resume)
 
 > Configured via `/dp-model`.
@@ -71,11 +71,11 @@ Collect text, single-choice and multi-choice answers when the agent needs clarif
 
 `read_pdf` reads a PDF one of two ways, decided by what the configuration can do.
 
-A model whose API carries a PDF document (Anthropic's native `document` block, Google's `inlineData`) reads the whole file in one request — text layer plus vision, the most faithful read available.
+A model whose API carries a PDF document (Anthropic's native `document` block, Google's `inlineData`) reads the text and visuals in one request. With `pages`, pdfjs first builds a PDF containing just those pages in memory and sends that slice to the model. A whole-document read sends the original file.
 
 Everything else is read locally, with no model and no external binary: pdfjs — shipped as `unpdf`, which bundles the engine in 3.5 MB instead of 38 — extracts the text layer in reading order, and embedded images are downscaled to 2000 px, re-encoded as JPEG and written under `<tmp>/decorated-pi/pdf/<hash>/`, with an `[image: /path (WxH)]` placeholder where each one sits on the page — so a figure stays attached to its caption. Encoding is `sharp` (libvips/mozjpeg): one pass for the 2000 px downscale and the JPEG, 22 ms and a 77 KB page for 2000×1414 pixels. A scan (no text layer) says so and lists its page images. The text is normalized: control and private-use characters dropped, runs of spaces collapsed, a word hyphenated across a line break rejoined, bare page numbers dropped, one `[page N]` marker per page.
 
-`pages` (`"1-5"`, 1-indexed) asks for a window, which only local extraction can honour, so it always takes that path; images follow the window (20 pages per call). The page count is stated in the result, so a long document is read in consecutive windows. A document model that refuses the file gets its own error back, with the page count, the size and a `pages` suggestion appended. `read` is untouched — a `.pdf` path handed to it still returns the file's raw bytes.
+`pages` (e.g. `"3"` or `"10-15"`, 1-indexed) limits both text and images on either path. A window ends at the last page or after 20 pages, whichever comes first. Results report the original page count and the effective range. Omit `pages` for a whole-document read: local extraction then reads text up to its character limit and saves images from the first 20 pages. A model refusal includes the provider error and, when possible, a smaller range to try. Use `read_pdf` for PDF files; `read` returns their raw bytes.
 
 The model comes from `/dp-model` → PDF, falling back to the session's active model — and only when its API can carry a document, which `/dp-model` enforces by listing only those models. A configured model that cannot is cleared on the next read, with a warning, and that read is extracted locally. Without a model, `read_pdf` still works: the local path needs no provider at all.
 

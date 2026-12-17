@@ -8,9 +8,9 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { registerPdfReaderTools } from "../tools/pdf/index.js";
-import { MAX_IMAGE_PAGES_PER_CALL } from "../tools/pdf/extract.js";
+import { extractPdfLocally, MAX_IMAGE_PAGES_PER_CALL } from "../tools/pdf/extract.js";
 import { getPdfModelKey, setPdfModelKey } from "../settings.js";
-import { buildScannedPdf, buildTextPdf } from "./pdf-fixture.js";
+import { buildPdf, buildScannedPdf, buildTextPdf } from "./pdf-fixture.js";
 import { agentDir } from "./agent-dir.js";
 
 function writePdf(name: string, body = buildTextPdf(2, 1)): string {
@@ -143,7 +143,20 @@ describe("read_pdf without a document model", () => {
     const result = await readPdf({ path: writePdf("window.pdf", buildScannedPdf(5)), pages: "2-3" }, { model: gatewayModel });
 
     expect(result.details).toMatchObject({ pageCount: 5, local: true, images: 2, pages: "2-3" });
+    expect(result.structuredContent.pages).toBe("2-3");
     expect(result.content[0].text).toContain("2 images from pages 2-3");
+  });
+
+  it("ends the reported range at the last page actually read when the text cap cuts a window short", async () => {
+    // Narrow glyphs keep 200 characters inside the fixture's page width.
+    const dense = { lines: Array.from({ length: 60 }, () => "i".repeat(200)) };
+    const file = writePdf("dense.pdf", buildPdf([{ lines: ["skip"] }, ...Array(12).fill(dense)]));
+    const result = await readPdf({ path: file, pages: "2-13" }, { model: gatewayModel });
+
+    expect(result.content[0].text).toContain("text from pages 2-11, truncated");
+    expect(result.content[0].text).toContain("[truncated: the text of page 12 onward");
+    expect(result.structuredContent).toMatchObject({ pageCount: 13, pages: "2-11" });
+    expect(result.details.pages).toBe("2-11");
   });
 
   it("works when no model is available at all", async () => {
@@ -182,7 +195,7 @@ describe("read_pdf with a document model", () => {
     expect(runtime.complete.mock.calls[0][0]).toBe(configured);
   });
 
-  it("reports the provider's refusal with the window escape", async () => {
+  it("reports the provider's refusal with a smaller window", async () => {
     const runtime = runtimeStub({
       complete: vi.fn().mockResolvedValue({
         content: [],
@@ -195,19 +208,25 @@ describe("read_pdf with a document model", () => {
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain("unsupported image: application/pdf");
     expect(result.content[0].text).toContain("the document has 3 pages");
-    expect(result.content[0].text).toContain('pages: "1-3"');
+    expect(result.content[0].text).toContain('pages: "1-2"');
   });
 
-  it("takes the local window when pages is passed", async () => {
-    const runtime = runtimeStub();
+  it("uses the configured model for a single page and keeps the scan in the sent PDF", async () => {
+    setPdfModelKey("google/gemini-2.5-flash");
+    const runtime = runtimeStub({ find: vi.fn().mockReturnValue(documentModel) });
     const result = await readPdf(
-      { path: writePdf("windowed.pdf", buildScannedPdf(3)), pages: "1-3" },
-      { model: documentModel, runtime },
+      { path: writePdf("windowed.pdf", buildScannedPdf(3)), pages: "2" },
+      { model: gatewayModel, runtime },
     );
 
-    expect(result.details.local).toBe(true);
-    expect(result.details.pdfModel).toBeUndefined();
-    expect(runtime.complete).not.toHaveBeenCalled();
+    expect(result.details).toMatchObject({ pageCount: 3, pdfModel: "google/gemini-2.5-flash", pages: "2-2" });
+    expect(result.structuredContent).toMatchObject({ local: false, pageCount: 3, pages: "2-2", images: [] });
+    expect(runtime.complete).toHaveBeenCalledOnce();
+    const attachment = runtime.complete.mock.calls[0][1].messages[0].content[1];
+    const slice = await extractPdfLocally(writePdf("sent-scan.pdf", Buffer.from(attachment.data, "base64")));
+    expect(slice.pageCount).toBe(1);
+    expect(slice.images).toHaveLength(1);
+    expect(slice.images[0]).toMatchObject({ width: 400, height: 300 });
   });
 });
 

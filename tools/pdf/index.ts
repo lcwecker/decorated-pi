@@ -1,11 +1,8 @@
 /**
  * pdf tools — `read_pdf`, the model-callable entry point for PDF documents.
  *
- * The tool decides between two reads (see core.ts): a model whose API carries a
- * PDF document reads the whole file, and everything else is extracted locally
- * with pdfjs — text layer plus page images written to disk, which the model then
- * `read`s if it needs them. `pages` always asks for the local window, because a
- * document request has no page range.
+ * A document model receives the full PDF or a locally prepared slice. The
+ * local reader extracts text and writes images from the same selection.
  *
  * pi's `read` stays pi's: its description and schema cannot be extended from an
  * extension, and it keeps returning raw bytes for a `.pdf` path.
@@ -25,8 +22,8 @@ const readPdfParams = Type.Object({
   pages: Type.Optional(
     Type.String({
       description:
-        `Page range to read, 1-indexed: "1-5", "3", or "10-20". At most ${MAX_IMAGE_PAGES_PER_CALL} pages of images per call. `
-        + `Omit it for the whole document; pass it to read a window, or to get another window's images.`,
+        `Page range to read, 1-indexed: "1-5", "3", or "10-20". At most ${MAX_IMAGE_PAGES_PER_CALL} pages per window. `
+        + `Applies to both text and images. Omit for a whole document read (local images: first ${MAX_IMAGE_PAGES_PER_CALL} pages).`,
     }),
   ),
 });
@@ -38,6 +35,7 @@ const readPdfParams = Type.Object({
 const ReadPdfOutputSchema = Type.Object({
   ok: Type.Boolean(),
   pageCount: Type.Optional(Type.Number()),
+  pages: Type.Optional(Type.String({ description: "Effective range in the original PDF when pages was supplied" })),
   local: Type.Optional(Type.Boolean()),
   pdfModel: Type.Optional(Type.String()),
   imagesDir: Type.Optional(Type.String()),
@@ -53,9 +51,10 @@ const ReadPdfOutputSchema = Type.Object({
 
 const readPdfDescription =
   `Read a PDF file's contents. Use this for .pdf paths — \`read\` returns their raw bytes. `
-  + `The text layer is read directly; images embedded in the document are written to disk and referenced as `
-  + `\`[image: /path (WxH)]\`, so \`read\` one when it matters. A model configured for PDFs reads the whole `
-  + `document instead. Pass \`pages\` (for example pages: "1-5") to read a window of a long document.`;
+  + `Pass \`pages\` (e.g. "1-5") to limit both text and images. A PDF-capable model receives the selected pages `
+  + `or the whole PDF when \`pages\` is omitted. Local extraction works offline. The text layer is read directly; `
+  + `images embedded in the document are written to disk and referenced as \`[image: /path (WxH)]\`, `
+  + `so \`read\` one when it matters.`;
 
 /** The model a PDF read goes to: the one configured in /dp-model, else the
  *  session's model — and only when that model's API can carry a PDF document.
@@ -122,15 +121,14 @@ export function registerPdfReaderTools(pi: ExtensionAPI): void {
           (message) => onUpdate?.({ content: [{ type: "text" as const, text: message }], details: {} }),
         );
 
-        // A text-only read has a nominal window but no images to name.
-        const pages = result.local && (result.local.requested || result.local.images.length > 0)
-          ? `${result.local.imageWindow.start}-${result.local.imageWindow.end}`
-          : undefined;
+        const window = result.range ?? (result.local?.images.length ? result.local.imageWindow : undefined);
+        const pages = window && `${window.start}-${window.end}`;
         return {
           content: [{ type: "text" as const, text: result.text }],
           structuredContent: {
             ok: true,
             pageCount: result.pageCount,
+            ...(result.range ? { pages } : {}),
             local: result.local !== undefined,
             ...(result.pdfModel ? { pdfModel: result.pdfModel } : {}),
             ...(result.local
@@ -161,7 +159,7 @@ export function registerPdfReaderTools(pi: ExtensionAPI): void {
           content: [{ type: "text" as const, text: `Cannot read PDF '${filePath}': ${message}` }],
           isError: true,
           details: {},
-          structuredContent: { ok: false } as never,
+          structuredContent: { ok: false, images: [] } as never,
         };
       }
     },

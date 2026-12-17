@@ -1,20 +1,7 @@
 /**
- * pdf core — read a PDF, either with a model that can carry the document or
- * locally.
- *
- * Two paths, decided by what the configuration can do:
- *
- *   - A model whose API carries a PDF document (Anthropic's native `document`
- *     block, Google's `inlineData`) reads the whole file: text layer plus vision
- *     in one request, which is the most faithful read available.
- *   - Everything else — no PDF model configured, an OpenAI-compatible gateway
- *     (whose API has no file field at all), a `pages` window — is read locally
- *     with pdfjs: text layer extracted, embedded images written to disk for the
- *     model to `read` on demand. No provider call, no external binary.
- *
- * The provider has the final word on what it accepts: a document request that
- * fails comes back with its own error, plus the page count and the `pages`
- * escape. Nothing here guesses which gateway forwards files.
+ * pdf core — select the reader by model capability and the content by page
+ * range. A document model receives a PDF containing just the selected pages.
+ * The local reader extracts text and embedded images from the same range.
  */
 
 import * as fs from "node:fs";
@@ -25,10 +12,13 @@ import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
 import {
   MAX_IMAGE_PAGES_PER_CALL,
   extractPdfLocally,
-  isPasswordError,
-  pageCountOf,
+  preparePdfForModel,
+  windowFor,
   type ExtractedImage,
+  type PageRange,
 } from "./extract.js";
+
+export { windowFor, type PageRange };
 
 const PDF_MIME_TYPE = "application/pdf";
 const ANTHROPIC_API = "anthropic-messages";
@@ -75,11 +65,6 @@ export function isPdfFile(filePath: string): boolean {
   }
 }
 
-export interface PageRange {
-  start: number;
-  end: number;
-}
-
 /** Parse a `pages` value: `"1-5"`, `"3"` or `"10-20"`, 1-indexed. A bare
  *  number is accepted as well, for callers that bypass pi's argument coercion. */
 export function parsePageRange(value: unknown): PageRange | undefined {
@@ -106,25 +91,6 @@ export function parsePageRange(value: unknown): PageRange | undefined {
 export function invalidPagesMessage(value: unknown): string {
   return `Invalid pages parameter: ${JSON.stringify(String(value))}. `
     + "Use formats like \"1-5\", \"3\", or \"10-20\". Pages are 1-indexed.";
-}
-
-/** The window actually used: clamped to the document and to the per-call image
- *  cap, and rejected when its first page lies past the end. The caller compares
- *  it with what was asked for, so the result can report both. */
-export function windowFor(
-  requested: PageRange,
-  pageCount: number,
-  cap = MAX_IMAGE_PAGES_PER_CALL,
-): PageRange {
-  if (requested.start > pageCount) {
-    throw new Error(
-      `page range ${requested.start}-${requested.end} starts past the last page (the document has ${pageCount}).`,
-    );
-  }
-  return {
-    start: requested.start,
-    end: Math.min(requested.end, pageCount, requested.start + cap - 1),
-  };
 }
 
 function modelLabel(model: Model<any>): string {
@@ -300,7 +266,8 @@ function responseText(response: AssistantMessage, model: Model<any>): string {
 export interface PdfReadResult {
   text: string;
   pageCount: number;
-  /** The model that read the document whole, when one did. */
+  /** The effective window in the original PDF, when explicitly requested. */
+  range?: PageRange;
   pdfModel?: string;
   /** Local extraction details, when the file was read without a model. */
   local?: {
@@ -313,15 +280,7 @@ export interface PdfReadResult {
   };
 }
 
-/** Read a PDF.
- *
- *  `pages` asks for a window, which only local extraction can honour, so it
- *  always takes the local path. Without `pages`, a configured document model
- *  reads the whole file and anything else is extracted locally.
- *
- *  A provider that refuses the document gets its own error back, with the page
- *  count and the `pages` escape appended — that is the moment to ask for a
- *  window. */
+/** A page window changes the document sent to the reader, never the reader. */
 export async function extractPdf(
   model: Model<any> | undefined,
   filePath: string,
@@ -332,20 +291,6 @@ export async function extractPdf(
 ): Promise<PdfReadResult> {
   const stage = onStage ?? (() => {});
 
-  let pageCount: number;
-  try {
-    pageCount = await pageCountOf(filePath);
-  } catch (error) {
-    if (isPasswordError(error)) {
-      throw new Error("it is password protected. Try using a CLI tool to extract or convert the PDF.");
-    }
-    throw error;
-  }
-  stage(`[PDF: ${pageCount === 1 ? "1 page" : `${pageCount} pages`}]`);
-  if (pageCount < 1) {
-    throw new Error("it has no pages.");
-  }
-
   const raw = pages === "" ? undefined : pages;
   let requested: PageRange | undefined;
   if (raw !== undefined) {
@@ -353,54 +298,38 @@ export async function extractPdf(
     if (!requested) throw new Error(invalidPagesMessage(raw));
   }
 
-  const documentModel = model && supportsPdfDocument(model) ? model : undefined;
-
-  if (documentModel && !requested) {
-    stage(`Reading the document with ${modelLabel(documentModel)}…`);
+  if (model && supportsPdfDocument(model)) {
+    if (requested) stage("Preparing selected PDF pages…");
+    const { pageCount, range, buffer } = await preparePdfForModel(filePath, requested, signal);
+    const pdfModel = modelLabel(model);
+    const selection = range ? rangeLabel(range) : "the document";
+    stage(`[PDF: ${pageCountLabel(pageCount)}] Reading ${selection} with ${pdfModel}…`);
+    const prompt = range
+      ? `${DEFAULT_PDF_PROMPT} The attachment contains ${selection} of the original ${pageCount}-page document. `
+        + `Use original page numbers starting at ${range.start}.`
+      : DEFAULT_PDF_PROMPT;
     try {
-      return {
-        text: await analyzePdfWithModel(
-          documentModel,
-          await fs.promises.readFile(filePath),
-          runtime,
-          DEFAULT_PDF_PROMPT,
-          signal,
-        ),
-        pageCount,
-        pdfModel: modelLabel(documentModel),
-      };
+      const text = await analyzePdfWithModel(model, buffer, runtime, prompt, signal);
+      const header = range ? `[PDF: ${selection} of ${pageCount}${clampNote(range, requested)}]\n\n` : "";
+      return { text: header + text, pageCount, range, pdfModel };
     } catch (error) {
       if (signal?.aborted) throw error;
       const reason = error instanceof Error ? error.message : String(error);
-      throw new Error(`${reason} ${pageRangeHint(filePath, pageCount)}`);
+      throw new Error(`${reason} ${pageRangeHint(filePath, pageCount, range)}`);
     }
   }
 
-  // Local path: `pages` picks the image window, the text covers the document
-  // from the start until the character ceiling is reached.
-  const imageWindow = requested
-    ? windowFor(requested, pageCount)
-    : { start: 1, end: Math.min(pageCount, MAX_IMAGE_PAGES_PER_CALL) };
-  stage(
-    imageWindow.end >= imageWindow.start
-      ? `Extracting text and image window ${imageWindow.start}-${imageWindow.end}…`
-      : "Extracting text…",
-  );
-
-  let extraction;
-  try {
-    extraction = await extractPdfLocally(filePath, imageWindow, signal);
-  } catch (error) {
-    if (isPasswordError(error)) {
-      throw new Error("it is password protected. Try using a CLI tool to extract or convert the PDF.");
-    }
-    throw error;
-  }
-
+  const extraction = await extractPdfLocally(filePath, requested, signal, (count, window) => {
+    const span = rangeLabel(window);
+    const action = requested ? `text and images from ${span}` : `text (images from ${span})`;
+    stage(`[PDF: ${pageCountLabel(count)}] Extracting ${action}…`);
+  });
+  const { pageCount } = extraction;
   const header = localHeader(extraction, requested, pageCount);
   return {
     text: `${header}\n\n${extraction.text}`,
     pageCount,
+    range: requested && extraction.imageWindow,
     local: {
       imagesDir: extraction.imagesDir,
       images: extraction.images,
@@ -412,6 +341,22 @@ export async function extractPdf(
   };
 }
 
+function pageCountLabel(count: number): string {
+  return count === 1 ? "1 page" : `${count} pages`;
+}
+
+function rangeLabel({ start, end }: PageRange): string {
+  return start === end ? `page ${start}` : `pages ${start}-${end}`;
+}
+
+function clampNote(range: PageRange, requested?: PageRange): string {
+  if (!requested || requested.end === range.end) return "";
+  const cap = range.end - range.start + 1 === MAX_IMAGE_PAGES_PER_CALL
+    ? `; ${MAX_IMAGE_PAGES_PER_CALL} pages per call`
+    : "";
+  return ` (requested ${requested.start}-${requested.end}${cap})`;
+}
+
 /** The line above a locally extracted read: what was read, where the images
  *  went, and — when a `pages` window was clamped — what was actually covered. */
 function localHeader(
@@ -419,30 +364,31 @@ function localHeader(
   requested: PageRange | undefined,
   pageCount: number,
 ): string {
-  const pages = pageCount === 1 ? "1 page" : `${pageCount} pages`;
-  const { imageWindow } = extraction;
-  const parts = [`[PDF: ${pages}, read locally`];
-  if (extraction.textPages < pageCount) {
-    parts.push(`text from pages 1-${extraction.textPages}${extraction.truncated ? ", truncated" : ""}`);
+  const { imageWindow, textPages, truncated } = extraction;
+  const parts = [`[PDF: ${pageCountLabel(pageCount)}, read locally`];
+  if (requested || truncated) {
+    const { start } = imageWindow;
+    const span = rangeLabel({ start, end: start + textPages - 1 });
+    parts.push(`text from ${span}${truncated ? ", truncated" : ""}${clampNote(imageWindow, requested)}`);
   }
-  const clamped = requested && (requested.start !== imageWindow.start || requested.end !== imageWindow.end);
   if (extraction.images.length > 0) {
-    const shown = `${extraction.images.length} image${extraction.images.length === 1 ? "" : "s"} `
-      + `from pages ${imageWindow.start}-${imageWindow.end} in ${extraction.imagesDir}`;
-    parts.push(clamped ? `${shown} (requested ${requested.start}-${requested.end}; ${MAX_IMAGE_PAGES_PER_CALL} pages per call)` : shown);
+    parts.push(`${extraction.images.length} image${extraction.images.length === 1 ? "" : "s"} `
+      + `from ${rangeLabel(imageWindow)} in ${extraction.imagesDir}`);
   } else {
     parts.push("no images");
   }
   return `${parts.join(" · ")}]`;
 }
 
-/** Appended to a provider's refusal: the two facts that make a window request
- *  possible, the size and the page count. */
-function pageRangeHint(filePath: string, pageCount: number): string {
+/** Suggest a strictly smaller slice of the failed request, retaining its start. */
+function pageRangeHint(filePath: string, pageCount: number, range?: PageRange): string {
   const size = formatFileSize(fs.statSync(filePath).size);
-  const example = `pages: "1-${Math.min(pageCount, MAX_IMAGE_PAGES_PER_CALL)}"`;
-  return `(the document has ${pageCount} ${pageCount === 1 ? "page" : "pages"}, ${size}; `
-    + `pass \`pages\` to read a window instead, e.g. ${example}).`;
+  const summary = `the document has ${pageCountLabel(pageCount)}, ${size}`;
+  const { start, end } = range ?? { start: 1, end: pageCount };
+  if (start === end) return `(${summary}).`;
+  const count = Math.min(MAX_IMAGE_PAGES_PER_CALL, Math.ceil((end - start + 1) / 2));
+  const example = count === 1 ? String(start) : `${start}-${start + count - 1}`;
+  return `(${summary}; try a smaller window, e.g. pages: "${example}").`;
 }
 
 export function formatFileSize(bytes: number): string {

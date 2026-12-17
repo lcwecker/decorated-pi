@@ -4,7 +4,8 @@
  * and a placeholder where each image sits.
  */
 
-import { describe, it, expect } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
+import { getEventListeners } from "node:events";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { buildPdf, buildScannedPdf, buildTextPdf, makeImage } from "./pdf-fixture.js";
@@ -82,6 +83,34 @@ describe("image extraction", () => {
     expect(result.text).toContain(`[image: ${extracted.path} (400×300)]`);
   });
 
+  it("keeps a shared image at each placement when pdfjs moves it to commonObjs", async () => {
+    const image = { data: makeImage(40, 30), width: 40, height: 30, x: 60, y: 300, displayWidth: 40, displayHeight: 30 };
+    const file = writePdf("shared.pdf", buildPdf([{ image }, { image }, { image }]));
+
+    const result = await extractPdfLocally(file, { start: 1, end: 3 });
+
+    expect(result.images.map((item) => item.page)).toEqual([1, 2, 3]);
+    for (const item of result.images) {
+      expect(fs.existsSync(item.path)).toBe(true);
+      expect(result.text).toContain(`[image: ${item.path} (40×30)]`);
+    }
+  });
+
+  it("skips tiny line tiles while keeping small figures and the text layer", async () => {
+    const pages = [[1, 5], [5, 1], [1, 1], [5, 5], [100, 1]].map(([width, height]) => ({
+      lines: ["body text"],
+      image: { data: makeImage(width, height), width, height, x: 60, y: 300, displayWidth: 40, displayHeight: 30 },
+    }));
+    const file = writePdf("tiles.pdf", buildPdf(pages));
+
+    const result = await extractPdfLocally(file, { start: 1, end: 5 });
+
+    expect(result.images.map((item) => item.page)).toEqual([4, 5]);
+    expect(result.text.match(/\[image:/g)).toHaveLength(2);
+    expect(result.text.match(/body text/g)).toHaveLength(5);
+    expect(fs.readdirSync(result.imagesDir)).toHaveLength(2);
+  });
+
   it("downscales an image larger than the 2000 px edge", async () => {
     const image = makeImage(2400, 1200);
     const file = writePdf("big.pdf", buildPdf([{
@@ -109,8 +138,10 @@ describe("image extraction", () => {
 
     expect(result.images.map((image) => image.page)).toEqual([2, 3]);
     expect(result.imageWindow).toEqual({ start: 2, end: 3 });
-    // Text still covers the document; it is the images that follow the window.
     expect(result.pageCount).toBe(5);
+    expect(result.textPages).toBe(2);
+    expect(result.text).toContain("no text layer in pages 2-3");
+    expect(result.text.match(/\[page \d+\]/g)).toEqual(["[page 2]", "[page 3]"]);
   });
 
   it("reuses the scratch directory for the same file version", async () => {
@@ -119,6 +150,44 @@ describe("image extraction", () => {
     const second = await extractPdfLocally(file, { start: 1, end: 1 });
     expect(second.imagesDir).toBe(first.imagesDir);
     expect(second.images[0]!.path).toBe(first.images[0]!.path);
+  });
+});
+
+describe("image object lookup", () => {
+  const { resolvePageImages } = __pdfExtractTest;
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("shares one deadline across missing objects and keeps only the pixels delivered in time", async () => {
+    vi.useFakeTimers();
+    const page = { objs: { get: vi.fn() }, commonObjs: { get: vi.fn() } };
+    const signal = new AbortController().signal;
+    const pending = resolvePageImages(page, ["img_1", "g_a", "g_a", "g_b"], signal);
+    const raw = { width: 40, height: 30, kind: 2, data: makeImage(40, 30) };
+    page.objs.get.mock.calls[0]![1](raw);
+
+    expect(page.commonObjs.get).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const images = await pending;
+    page.commonObjs.get.mock.calls[0]![1](raw); // A late callback cannot change the result.
+    expect([...images.keys()]).toEqual(["img_1"]);
+    expect(getEventListeners(signal, "abort")).toHaveLength(0);
+  });
+
+  it("cancels an in-flight image wait immediately and clears the page timer", async () => {
+    vi.useFakeTimers();
+    const page = { objs: { get: vi.fn() }, commonObjs: { get: vi.fn() } };
+    const controller = new AbortController();
+    const pending = resolvePageImages(page, ["g_pending"], controller.signal);
+    expect(page.commonObjs.get).toHaveBeenCalledOnce();
+
+    controller.abort();
+    await expect(pending).rejects.toThrow(/cancelled/);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
   });
 });
 
@@ -169,5 +238,8 @@ describe("normalization", () => {
     const text = assembleText([["page one"]], true, 5);
     expect(text).toContain("page one");
     expect(text).toContain("[truncated: the text of page 2 onward was not read (document has 5 pages)]");
+    const window = assembleText([["page three"]], true, 5, 3);
+    expect(window).toContain("[page 3]");
+    expect(window).toContain("[truncated: the text of page 4 onward");
   });
 });

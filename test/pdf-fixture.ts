@@ -48,17 +48,20 @@ export function buildPdf(pages: FixturePage[]): Buffer {
   const pageTree = add("");
   const font = add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
   const pageIds: number[] = [];
+  // Reusing a FixtureImage across pages references the same PDF XObject.
+  const imageIds = new Map<FixtureImage, number>();
 
   for (const page of pages) {
     const parts: string[] = [];
     let imageId: number | undefined;
     if (page.image) {
       const image = page.image;
-      imageId = add({
+      imageId = imageIds.get(image) ?? add({
         dict: `<< /Type /XObject /Subtype /Image /Width ${image.width} /Height ${image.height} `
           + `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Length ${image.data.length} >>`,
         stream: image.data,
       });
+      imageIds.set(image, imageId);
       parts.push(`q ${image.displayWidth} 0 0 ${image.displayHeight} ${image.x} ${image.y} cm /Im0 Do Q`);
     }
     if (page.lines?.length) {

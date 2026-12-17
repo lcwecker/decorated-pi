@@ -6,7 +6,8 @@
  * surface by test/pdf-tool.test.ts.
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+import { getResolvedPDFJS } from "unpdf";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -14,6 +15,7 @@ import {
   analyzePdfWithModel,
   extractPdf,
 } from "../tools/pdf/core.js";
+import { extractPdfLocally } from "../tools/pdf/extract.js";
 import { buildScannedPdf, buildTextPdf } from "./pdf-fixture.js";
 import { agentDir } from "./agent-dir.js";
 
@@ -283,10 +285,6 @@ describe("analyzePdfWithModel", () => {
 });
 
 describe("extractPdf", () => {
-  beforeEach(() => {
-    // Each case builds its own file, so the scratch cache never leaks between them.
-  });
-
   it("reads the whole document with a model that can carry it", async () => {
     const runtime = runtimeStub();
     const file = writePdf("whole.pdf", buildTextPdf(3));
@@ -298,6 +296,8 @@ describe("extractPdf", () => {
     expect(result.local).toBeUndefined();
     expect(result.text).toBe("Extracted PDF contents: Chapter 1");
     expect(runtime.complete).toHaveBeenCalledTimes(1);
+    const attachment = runtime.complete.mock.calls[0][1].messages[0].content[1];
+    expect(attachment.data).toBe(fs.readFileSync(file).toString("base64"));
   });
 
   it("reads locally when no model is configured", async () => {
@@ -324,17 +324,80 @@ describe("extractPdf", () => {
     expect(runtime.complete).not.toHaveBeenCalled();
   });
 
-  it("takes the local window when pages is asked for, even with a document model", async () => {
+  it("sends only the selected pages to the model, with their original numbering", async () => {
     const runtime = runtimeStub();
-    const file = writePdf("windowed.pdf", buildScannedPdf(5));
+    const file = writePdf("windowed.pdf", buildTextPdf(5, 1));
 
     const result = await extractPdf(googleModel, file, runtime, "2-3");
 
-    expect(result.pdfModel).toBeUndefined();
-    expect(result.local?.imageWindow).toEqual({ start: 2, end: 3 });
-    expect(result.local?.requested).toEqual({ start: 2, end: 3 });
-    expect(result.local?.images).toHaveLength(2);
+    expect(result).toMatchObject({ pageCount: 5, range: { start: 2, end: 3 }, pdfModel: "google/gemini-3-pro" });
+    expect(result.local).toBeUndefined();
+    expect(result.text).toContain("[PDF: pages 2-3 of 5]");
+    expect(result.text).toContain("Extracted PDF contents: Chapter 1");
+    expect(runtime.complete).toHaveBeenCalledOnce();
+    const [prompt, attachment] = runtime.complete.mock.calls[0][1].messages[0].content;
+    expect(prompt.text).toContain("pages 2-3 of the original 5-page document");
+    expect(attachment.mimeType).toBe("application/pdf");
+    // Reopen the actual outgoing bytes, so sending the whole file with a
+    // page-specific prompt cannot satisfy this test.
+    const sent = writePdf("sent.pdf", Buffer.from(attachment.data, "base64"));
+    const slice = await extractPdfLocally(sent);
+    expect(slice.pageCount).toBe(2);
+    expect(slice.text).toBe("[page 1]\n\nPage 2 line 1: hello world.\n\n[page 2]\n\nPage 3 line 1: hello world.");
+  });
+
+  it("keeps the original file local when pdfjs fails to build a slice", async () => {
+    const runtime = runtimeStub();
+    const file = writePdf("unsliceable.pdf", buildTextPdf(3));
+    // The bundled worker can resolve extractPages with null on failure.
+    const pdfjs = await getResolvedPDFJS();
+    const task = pdfjs.getDocument({ data: new Uint8Array(buildTextPdf(1)), verbosity: 0 });
+    const prototype = Object.getPrototypeOf(await task.promise);
+    await task.destroy();
+    const extract = vi.spyOn(prototype, "extractPages").mockResolvedValue(null);
+    try {
+      await expect(extractPdf(googleModel, file, runtime, "2")).rejects.toThrow(/could not prepare/);
+      expect(runtime.complete).not.toHaveBeenCalled();
+    } finally {
+      extract.mockRestore();
+    }
+  });
+
+  it("clamps the PDF attachment before upload and reports the effective window", async () => {
+    const runtime = runtimeStub();
+    const file = writePdf("model-cap.pdf", buildTextPdf(26, 1));
+
+    const result = await extractPdf(googleModel, file, runtime, "4-25");
+
+    expect(result.range).toEqual({ start: 4, end: 23 });
+    expect(result.text).toContain("pages 4-23 of 26 (requested 4-25; 20 pages per call)");
+    const attachment = runtime.complete.mock.calls[0][1].messages[0].content[1];
+    const slice = await extractPdfLocally(writePdf("capped.pdf", Buffer.from(attachment.data, "base64")));
+    expect(slice.pageCount).toBe(20);
+    expect(slice.text).toContain("Page 4 line 1");
+    expect(slice.text).toContain("Page 23 line 1");
+    expect(slice.text).not.toContain("Page 24 line 1");
+  });
+
+  it("limits local text to the same original pages, even beyond the first image window", async () => {
+    const runtime = runtimeStub();
+    const file = writePdf("local-window.pdf", buildTextPdf(25, 1));
+
+    const result = await extractPdf(gatewayModel, file, runtime, "22-30");
+
+    expect(result.pageCount).toBe(25);
+    expect(result.range).toEqual({ start: 22, end: 25 });
+    expect(result.local?.textPages).toBe(4);
+    expect(result.text).toContain("text from pages 22-25 (requested 22-30");
+    expect(result.text).not.toContain("Page 21 line 1");
+    expect(result.text).toContain("[page 22]\n\nPage 22 line 1");
+    expect(result.text).toContain("[page 25]\n\nPage 25 line 1");
     expect(runtime.complete).not.toHaveBeenCalled();
+
+    const whole = await extractPdf(undefined, file, runtime);
+    expect(whole.range).toBeUndefined();
+    expect(whole.local?.imageWindow).toEqual({ start: 1, end: 20 });
+    expect(whole.local?.textPages).toBe(25);
   });
 
   it("clamps a window to the per-call cap and says what was asked for", async () => {
@@ -347,7 +410,7 @@ describe("extractPdf", () => {
     expect(result.text).toContain("requested 1-25; 20 pages per call");
   });
 
-  it("reports the provider's refusal with the page count and the window escape", async () => {
+  it("reports the provider's refusal with a smaller window inside the failed selection", async () => {
     const runtime = runtimeStub({
       complete: vi.fn().mockResolvedValue({
         content: [],
@@ -358,7 +421,10 @@ describe("extractPdf", () => {
     const file = writePdf("refused.pdf", buildTextPdf(6));
 
     await expect(extractPdf(googleModel, file, runtime)).rejects.toThrow(
-      /unsupported image: application\/pdf \(the document has 6 pages, .*; pass `pages` to read a window instead, e\.g\. pages: "1-6"\)\./,
+      /unsupported image: application\/pdf \(the document has 6 pages, .*; try a smaller window, e\.g\. pages: "1-3"\)\./,
+    );
+    await expect(extractPdf(googleModel, file, runtime, "3-6")).rejects.toThrow(
+      /try a smaller window, e\.g\. pages: "3-4"/,
     );
   });
 
@@ -367,6 +433,8 @@ describe("extractPdf", () => {
     const file = writePdf("short.pdf", buildTextPdf(2));
 
     await expect(extractPdf(undefined, file, runtime, "5-8")).rejects.toThrow(/starts past the last page/);
+    await expect(extractPdf(googleModel, file, runtime, "5-8")).rejects.toThrow(/starts past the last page/);
+    expect(runtime.complete).not.toHaveBeenCalled();
   });
 
   it("refuses an unparsable pages value", async () => {

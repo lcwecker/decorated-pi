@@ -1,10 +1,6 @@
 /**
- * pdf extract — read a PDF locally, with no model and no external binary.
- *
- * pdftotext/pdfimages are poppler binaries; this module replaces all three of
- * them (pdfinfo, pdftotext, pdfimages) with pdfjs, which is pure JavaScript and
- * therefore works on every platform pi runs on. What it produces is a text
- * document the model reads directly:
+ * pdf extract — use the pdfjs engine bundled with unpdf to prepare a PDF
+ * slice for a model or to read the selected pages locally. A local read yields:
  *
  *   - the text layer in reading order, normalized (the rules live in
  *     `normalizeLines` and `assembleText`),
@@ -22,6 +18,7 @@ import * as os from "node:os";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { getResolvedPDFJS } from "unpdf";
+import type { PDFDocumentProxy, PDFPageProxy } from "unpdf/pdfjs";
 
 /** Longest edge an extracted image is kept at. pi's own image pipeline shrinks
  *  to 2000 px before sending, so anything above it would be wasted disk and
@@ -34,8 +31,8 @@ const JPEG_QUALITY = 85;
  *  the conversation. */
 const MAX_TEXT_CHARS = 120_000;
 
-/** Pages whose images are extracted in one call. Text is cheap and covers the
- *  whole document; image files are not, so they follow the window. */
+/** Limit for explicit page windows on both paths. A whole local read also
+ *  limits image extraction to this many pages, while text has its own cap. */
 export const MAX_IMAGE_PAGES_PER_CALL = 20;
 
 /** Cache dirs older than this are swept on the first extraction of a process. */
@@ -44,6 +41,25 @@ const CACHE_MAX_AGE_MS = 2 * 24 * 60 * 60 * 1000;
 export interface PageRange {
   start: number;
   end: number;
+}
+
+/** The window actually used: clamped to the document and to the per-call
+ *  cap, and rejected when its first page lies past the end. The caller compares
+ *  it with what was asked for, so the result can report both. */
+export function windowFor(
+  requested: PageRange,
+  pageCount: number,
+  cap = MAX_IMAGE_PAGES_PER_CALL,
+): PageRange {
+  if (requested.start > pageCount) {
+    throw new Error(
+      `page range ${requested.start}-${requested.end} starts past the last page (the document has ${pageCount}).`,
+    );
+  }
+  return {
+    start: requested.start,
+    end: Math.min(requested.end, pageCount, requested.start + cap - 1),
+  };
 }
 
 export interface ExtractedImage {
@@ -75,8 +91,7 @@ export interface LocalExtraction {
 const imageKindRgb = 2;
 const imageKindRgba = 3;
 
-/** pdfjs rejects with a `PasswordException` for an encrypted file; the caller
- *  turns that into the sentence the model can act on. */
+/** pdfjs rejects with a `PasswordException` for an encrypted file. */
 export function isPasswordError(error: unknown): boolean {
   return error instanceof Error && error.name === "PasswordException";
 }
@@ -86,7 +101,7 @@ type Pdfjs = Awaited<ReturnType<typeof getResolvedPDFJS>>;
 /** Load pdfjs once per process. `unpdf` ships the same engine (it bundles
  *  pdfjs-dist) as a single 3.5 MB package instead of a 38 MB one; the document
  *  proxy it hands back carries `getTextContent`, `getOperatorList` and
- *  `page.objs`, which is all this module uses. */
+ *  the page-local and document-wide image caches. */
 let pdfjsPromise: Promise<Pdfjs> | undefined;
 function loadPdfjs(): Promise<Pdfjs> {
   pdfjsPromise ??= getResolvedPDFJS();
@@ -129,6 +144,10 @@ function sweepOldCaches(): void {
  *  CPU; handing control back between pages keeps the TUI painting. */
 function yieldToLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
+}
+
+function checkCancelled(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new Error("the read was cancelled");
 }
 
 interface RawImage {
@@ -261,61 +280,90 @@ function normalizeLines(pieces: TextPiece[]): string[] {
 /** Assemble the reader-facing text: one `[page N]` marker per page (only when
  *  there is more than one page), a blank line between pages, and the truncation
  *  note when the ceiling was hit. */
-function assembleText(pages: string[][], truncated: boolean, pageCount: number): string {
+function assembleText(pages: string[][], truncated: boolean, pageCount: number, firstPage = 1): string {
   const parts: string[] = [];
   pages.forEach((lines, index) => {
-    if (pageCount > 1) parts.push(`[page ${index + 1}]`);
+    if (pageCount > 1) parts.push(`[page ${firstPage + index}]`);
     if (lines.length > 0) parts.push(lines.join("\n"));
     else parts.push("[no text layer on this page]");
   });
   let text = parts.join("\n\n").replace(/\n{3,}/g, "\n\n").trim();
   if (truncated) {
-    text += `\n\n[truncated: the text of page ${pages.length + 1} onward was not read (document has ${pageCount} pages)]`;
+    text += `\n\n[truncated: the text of page ${firstPage + pages.length} onward was not read (document has ${pageCount} pages)]`;
   }
   return text;
 }
 
-/** Page count only — everything the caller needs before deciding which path to
- *  take. Throws pdfjs's PasswordException for an encrypted file. */
-export async function pageCountOf(filePath: string): Promise<number> {
+/** Use the same open document for the page count and the actual read. Release
+ *  the worker before a model request starts, including on extraction errors. */
+async function withPdfDocument<T>(
+  filePath: string,
+  read: (doc: PDFDocumentProxy, pdfjs: Pdfjs) => T | Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  checkCancelled(signal);
   const pdfjs = await loadPdfjs();
   const task = pdfjs.getDocument({ data: new Uint8Array(await fs.promises.readFile(filePath)), verbosity: 0 });
-  const doc = await task.promise;
   try {
-    return doc.numPages;
+    const doc = await task.promise;
+    checkCancelled(signal);
+    if (doc.numPages < 1) throw new Error("it has no pages.");
+    return await read(doc, pdfjs);
+  } catch (error) {
+    if (isPasswordError(error)) {
+      throw new Error("it is password protected. Try using a CLI tool to extract or convert the PDF.");
+    }
+    throw error;
   } finally {
     await task.destroy();
   }
 }
 
-/** Read a PDF with no model: text layer plus extracted images.
- *
- *  `range` is the window whose images are written out; text covers the document
- *  from the start up to the character ceiling. */
+export function pageCountOf(filePath: string): Promise<number> {
+  return withPdfDocument(filePath, (doc) => doc.numPages);
+}
+
+/** pdfjs uses document: null for the open PDF, and inclusive zero-based ranges.
+ *  A failed extraction can return null. Never fall back to sending the full file. */
+export function preparePdfForModel(filePath: string, requested?: PageRange, signal?: AbortSignal) {
+  return withPdfDocument(filePath, async (doc) => {
+    const pageCount = doc.numPages;
+    const range = requested && windowFor(requested, pageCount);
+    const data = range
+      ? await doc.extractPages([{ document: null, includePages: [[range.start - 1, range.end - 1]] }])
+      : await doc.getData();
+    checkCancelled(signal);
+    if (!data?.length) throw new Error("could not prepare the requested PDF pages for the model.");
+    return { pageCount, range, buffer: Buffer.from(data) };
+  }, signal);
+}
+
+/** An explicit window covers both text and images. A whole read keeps going
+ *  for text after the first window of images. */
 export async function extractPdfLocally(
   filePath: string,
-  range: PageRange,
+  range?: PageRange,
   signal?: AbortSignal,
+  onStart?: (pageCount: number, imageWindow: PageRange) => void,
 ): Promise<LocalExtraction> {
   sweepOldCaches();
+  const imagesDir = cacheDirFor(filePath, fs.statSync(filePath));
 
-  const pdfjs = await loadPdfjs();
-  const stat = fs.statSync(filePath);
-  const imagesDir = cacheDirFor(filePath, stat);
-  const task = pdfjs.getDocument({ data: new Uint8Array(await fs.promises.readFile(filePath)), verbosity: 0 });
-  const doc = await task.promise;
-
-  try {
+  return withPdfDocument(filePath, async (doc, pdfjs) => {
     const pageCount = doc.numPages;
+    const imageWindow = windowFor(range ?? { start: 1, end: pageCount }, pageCount);
+    const firstPage = imageWindow.start;
+    const lastPage = range ? imageWindow.end : pageCount;
+    onStart?.(pageCount, imageWindow);
     const images: ExtractedImage[] = [];
     const pages: string[][] = [];
     let usedChars = 0;
     let truncated = false;
 
-    if (pageCount >= 1) fs.mkdirSync(imagesDir, { recursive: true });
+    fs.mkdirSync(imagesDir, { recursive: true });
 
-    for (let pageNumber = 1; pageNumber <= pageCount; pageNumber++) {
-      if (signal?.aborted) throw new Error("the read was cancelled");
+    for (let pageNumber = firstPage; pageNumber <= lastPage; pageNumber++) {
+      checkCancelled(signal);
 
       const page = await doc.getPage(pageNumber);
       const textContent = await page.getTextContent();
@@ -323,14 +371,25 @@ export async function extractPdfLocally(
         .filter((item): item is Extract<typeof item, { str: string }> => "str" in item && typeof item.str === "string")
         .map((item) => ({ str: item.str, transform: item.transform as number[], width: item.width }));
 
-      const inWindow = pageNumber >= range.start && pageNumber <= range.end;
-      const placements = inWindow ? await imagePlacements(page, pdfjs.OPS) : [];
+      // Count only the text layer: a scan's placeholders are not text, and the
+      // caller uses this number to decide whether the file has one at all.
+      const chars = items.reduce((sum, item) => sum + item.str.trim().length, 0);
+      if (usedChars + chars > MAX_TEXT_CHARS && pages.length > 0) {
+        truncated = true;
+        break;
+      }
+      usedChars += chars;
+
+      const placements = pageNumber <= imageWindow.end ? await imagePlacements(page, pdfjs.OPS) : [];
+      const objects = await resolvePageImages(page, placements.map((item) => item.objId), signal);
       const pageImages: Array<{ x: number; y: number; width: number; height: number; placeholder: string }> = [];
 
       for (let index = 0; index < placements.length; index++) {
         const placement = placements[index]!;
-        const image = await writeImage(page, placement, imagesDir, pageNumber, index + 1);
-        if (!image) continue;
+        const raw = objects.get(placement.objId);
+        if (!raw) continue;
+        checkCancelled(signal);
+        const image = await writeImage(raw, placement, imagesDir, pageNumber, index + 1);
         images.push(image);
         pageImages.push({
           x: placement.x,
@@ -342,37 +401,30 @@ export async function extractPdfLocally(
       }
 
       const lines = normalizeLines(pagePieces(items, pageImages));
-      // Count only the text layer: a scan's placeholders are not text, and the
-      // caller uses this number to decide whether the file has one at all.
-      const chars = items.reduce((sum, item) => sum + item.str.trim().length, 0);
-      if (usedChars + chars > MAX_TEXT_CHARS && pages.length > 0) {
-        truncated = true;
-        break;
-      }
-      usedChars += chars;
       pages.push(lines);
       await yieldToLoop();
     }
 
-    const body = assembleText(pages, truncated, pageCount);
-    // A scan has no text layer at all; say so once instead of leaving the
-    // model to infer it from a page full of placeholders.
+    checkCancelled(signal);
+    const body = assembleText(pages, truncated, pageCount, firstPage);
+    const lastRead = firstPage + pages.length - 1;
+    const scope = firstPage === 1 && pages.length === pageCount
+      ? `this PDF: ${pageCount} ${pageCount === 1 ? "page" : "pages"}`
+      : `pages ${firstPage}-${lastRead}`;
     const text = usedChars === 0 && images.length > 0
-      ? `[no text layer in this PDF: ${pageCount} ${pageCount === 1 ? "page" : "pages"}, the content is images]\n\n${body}`
+      ? `[no text layer in ${scope}, the content is images]\n\n${body}`
       : body;
 
     return {
       pageCount,
       text,
-      imageWindow: range,
+      imageWindow: { start: firstPage, end: Math.min(lastRead, imageWindow.end) },
       images,
       imagesDir,
       truncated,
       textPages: pages.length,
     };
-  } finally {
-    await task.destroy();
-  }
+  }, signal);
 }
 
 interface Placement {
@@ -385,7 +437,7 @@ interface Placement {
 
 /** Walk a page's operator list, tracking the current transformation matrix, so
  *  each image's position and displayed size on the page is known. */
-async function imagePlacements(page: any, ops: Pdfjs["OPS"]): Promise<Placement[]> {
+async function imagePlacements(page: PDFPageProxy, ops: Pdfjs["OPS"]): Promise<Placement[]> {
   const list = await page.getOperatorList();
   const placements: Placement[] = [];
   const stack: number[][] = [];
@@ -410,8 +462,13 @@ async function imagePlacements(page: any, ops: Pdfjs["OPS"]): Promise<Placement[
       const m = list.argsArray[i] as number[];
       ctm = multiply(ctm, m);
     } else if (fn === ops.paintImageXObject || (ops as any).paintJpegXObject === fn) {
+      const [objId, width, height] = list.argsArray[i] ?? [];
+      if (typeof objId !== "string" || !objId) continue;
+      // Some PDFs draw rules with thousands of 1×5 or 5×1 tiles. Check the
+      // source pixels before looking them up; the page transform can stretch them.
+      if (Math.min(width, height) === 1 && Math.max(width, height) <= 8) continue;
       placements.push({
-        objId: String(list.argsArray[i]?.[0] ?? ""),
+        objId,
         x: ctm[4] ?? 0,
         y: ctm[5] ?? 0,
         width: Math.abs(ctm[0] ?? 0),
@@ -470,34 +527,58 @@ async function loadSharp(): Promise<SharpLike> {
   }
 }
 
-/** Resolve one image object, re-encode it and write it. Returns undefined when
- *  pdfjs cannot hand back pixels (an inline mask, an unsupported kind). */
+type ImageStore = Pick<PDFPageProxy["objs"], "get">;
+
+/** The operator list can arrive before its pixels. Request each object once,
+ *  with a single deadline for the page, so a missing image painted repeatedly
+ *  cannot cost five seconds per placement. Keep the pixels that arrived. */
+async function resolvePageImages(
+  page: { objs: ImageStore; commonObjs: ImageStore },
+  ids: string[],
+  signal?: AbortSignal,
+): Promise<Map<string, RawImage>> {
+  checkCancelled(signal);
+  const images = new Map<string, RawImage>();
+  if (!ids.length) return images;
+
+  const pending = new Set(ids);
+  await new Promise<void>((resolve) => {
+    const timeout = setTimeout(finish, 5_000);
+    signal?.addEventListener("abort", finish, { once: true });
+
+    function finish() {
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", finish);
+      pending.clear();
+      resolve();
+    }
+
+    for (const id of pending) {
+      const ready = (image?: RawImage) => {
+        if (!pending.delete(id)) return; // Late delivery after timeout or cancellation.
+        if (image?.data && image.width && image.height) images.set(id, image);
+        if (!pending.size) finish();
+      };
+      // pdfjs promotes cross-page XObjects to the document cache under g_ IDs.
+      const store = id.startsWith("g_") ? page.commonObjs : page.objs;
+      try {
+        store.get(id, ready, () => ready());
+      } catch {
+        ready();
+      }
+    }
+  });
+  checkCancelled(signal);
+  return images;
+}
+
 async function writeImage(
-  page: any,
+  raw: RawImage,
   placement: Placement,
   dir: string,
   pageNumber: number,
   index: number,
-): Promise<ExtractedImage | undefined> {
-  let raw: RawImage | undefined;
-  try {
-    raw = await new Promise<RawImage | undefined>((resolve) => {
-      const timeout = setTimeout(() => resolve(undefined), 5_000);
-      try {
-        page.objs.get(placement.objId, (obj: RawImage | undefined) => {
-          clearTimeout(timeout);
-          resolve(obj);
-        });
-      } catch {
-        clearTimeout(timeout);
-        resolve(undefined);
-      }
-    });
-  } catch {
-    return undefined;
-  }
-  if (!raw?.data || !raw.width || !raw.height) return undefined;
-
+): Promise<ExtractedImage> {
   const encoded = await encodeJpeg(raw);
 
   const path = join(dir, `p${String(pageNumber).padStart(3, "0")}-${index}.jpg`);
@@ -515,6 +596,7 @@ async function writeImage(
 }
 
 export const __pdfExtractTest = {
+  resolvePageImages,
   normalizeLines,
   assembleText,
   cacheDirFor,
