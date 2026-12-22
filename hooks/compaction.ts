@@ -27,6 +27,7 @@ import { uuidv7, type Model } from "@earendil-works/pi-ai";
 import { getCompactModelKey } from "../settings.js";
 import { parseModelKey } from "../settings.js";
 import type { Module, Skeleton } from "./skeleton.js";
+import { recordNestedEdits, supplementFileOps } from "./compaction-files.js";
 
 type CompactionReason = "manual" | "threshold" | "overflow";
 
@@ -176,6 +177,9 @@ export const compactionModule: Module = {
         return undefined;
       },
     ],
+    tool_result: [
+      (event, _ctx, pi) => recordNestedEdits(event, pi),
+    ],
     session_compact: [
       (event, ctx) => {
         // `/compact` is the user's own call, and `willRetry` means pi already
@@ -210,6 +214,9 @@ export const compactionModule: Module = {
     ],
     session_before_compact: [
       async (event, ctx) => {
+        // Pi uses this same preparation when it runs default compaction,
+        // including the fallback after a custom summary request fails.
+        supplementFileOps(event, ctx.cwd);
         const model = getConfiguredCompactModel(ctx.modelRegistry);
         if (!model) return; // No custom compact model configured → let pi run its default compaction.
         const { preparation, customInstructions, signal } = event;

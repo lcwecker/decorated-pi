@@ -35,6 +35,7 @@ function makePreparation(overrides: Record<string, any> = {}) {
 function makeEvent(prepOverrides: Record<string, any> = {}, overrides: Record<string, any> = {}) {
   return {
     preparation: makePreparation(prepOverrides),
+    branchEntries: [],
     customInstructions: "focus on security",
     signal: undefined,
     ...overrides,
@@ -43,6 +44,7 @@ function makeEvent(prepOverrides: Record<string, any> = {}, overrides: Record<st
 
 function makeCtx(modelOverrides: Record<string, unknown> = {}, completeImpl?: any) {
   return {
+    cwd: "/project",
     hasUI: false,
     modelRegistry: {
       find: () => ({ id: "compact-model", maxTokens: 8192, ...modelOverrides }),
@@ -136,6 +138,122 @@ describe("compaction session_before_compact", () => {
       modelRegistry: { find: () => undefined, complete: async () => { throw new Error("must not be called"); } },
     };
     expect(await handler(makeEvent(), ctx)).toBeUndefined();
+  });
+});
+
+describe("compaction file lists", () => {
+  const compact = compactionModule.hooks.session_before_compact![0] as any;
+  const patch = (id: string, path: string) => ({ type: "toolCall", name: "patch", id, arguments: { path } });
+  const result = (toolName: string, toolCallId: string, extra = {}) => ({
+    role: "toolResult", toolName, toolCallId, content: [], isError: false, ...extra,
+  });
+
+  it("counts applied patches and the files actually written by a multi-file rename", async () => {
+    const event = makeEvent({
+      messagesToSummarize: [
+        { role: "assistant", content: [patch("p1", "src/a.ts"), patch("p2", "failed.ts"), patch("p3", "pending.ts")] },
+        result("patch", "p2", { isError: true }),
+        result("patch", "p1"),
+      ],
+      isSplitTurn: true,
+      turnPrefixMessages: [
+        result("lsp_rename", "r1", {
+          details: { ok: true, changes: [{ file: "/project/src/a.ts" }, { file: "c.ts" }, { file: "c.ts" }] },
+        }),
+        result("lsp_rename", "r2", { details: { preview: true, changes: [{ file: "preview.ts" }] } }),
+        result("lsp_rename", "r3", { details: { ok: false, changes: [{ file: "partial.ts" }] } }),
+        result("lsp_rename", "r4", { details: { ok: true, changes: [] } }),
+      ],
+    });
+    const { compaction } = await compact(event, makeCtx());
+    expect(compaction.details).toEqual({
+      readFiles: [],
+      modifiedFiles: ["c.ts", "partial.ts", "src/a.ts", "src/b.ts"],
+    });
+    expect(compaction.summary).toBe("the summary\n\n<modified-files>\nc.ts\npartial.ts\nsrc/a.ts\nsrc/b.ts\n</modified-files>");
+  });
+
+  it("keeps nested writes with the summarized parent, even when pi omits arguments", async () => {
+    const branchEntries: unknown[] = [];
+    const pi = {
+      appendEntry: (customType: string, data: unknown) => branchEntries.push({ type: "custom", customType, data }),
+    };
+    const record = (parentToolCallId: string, toolName: string, input: unknown, details?: unknown) =>
+      compactionModule.hooks.tool_result![0]({ parentToolCallId, toolName, input, details }, makeCtx() as any, pi as any);
+    record("script", "patch", { path: "big.ts" });
+    record("script", "lsp_rename", { path: "target.ts" }, { changes: [{ file: "one.ts" }, { file: "two.ts" }] });
+    record("script", "lsp_rename", { preview: true }, { preview: true, changes: [{ file: "preview.ts" }] });
+    record("kept", "patch", { path: "recent.ts" });
+    const event = makeEvent({
+      messagesToSummarize: [result("codemode", "script", {
+        isError: true, // the script failed after writing some files
+        nestedCalls: { complete: false, calls: [
+          { name: "patch", status: "ok", argumentsBytes: 10000 },
+          { name: "patch", status: "ok", arguments: { path: "older.ts" } },
+          { name: "patch", status: "error", arguments: { path: "failed.ts" } },
+          { name: "patch", status: "unfinished", arguments: { path: "pending.ts" } },
+        ] },
+      })],
+    }, { branchEntries });
+    const { compaction } = await compact(event, makeCtx());
+    expect(compaction.details.modifiedFiles).toEqual(["big.ts", "older.ts", "one.ts", "src/b.ts", "two.ts"]);
+  });
+
+  it("records nested reads, writes, and edits, and matches deeper nested ids to the root call", async () => {
+    const branchEntries: unknown[] = [];
+    const pi = {
+      appendEntry: (customType: string, data: unknown) => branchEntries.push({ type: "custom", customType, data }),
+    };
+    const record = (parentToolCallId: string, toolName: string, input: unknown, details?: unknown, isError = false) =>
+      compactionModule.hooks.tool_result![0](
+        { parentToolCallId, toolName, input, details, isError },
+        makeCtx() as any,
+        pi as any,
+      );
+    record("script", "read", { path: "seen.ts" });
+    record("script/1", "read", { path: "deep-read.ts" });
+    record("script", "write", { path: "written.ts", content: "x".repeat(10000) });
+    record("script/1/2", "edit", { path: "edited.ts", oldText: "a", newText: "b" });
+    record("script", "write", { path: "failed-write.ts" }, undefined, true);
+    const event = makeEvent({
+      fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+      messagesToSummarize: [result("codemode", "script", {
+        nestedCalls: { complete: false, calls: [
+          { name: "read", status: "ok", argumentsBytes: 9000 },
+          { name: "write", status: "ok", argumentsBytes: 12000 },
+          { name: "read", status: "ok", arguments: { path: "small-read.ts" } },
+          { name: "write", status: "ok", arguments: { path: "small-write.ts" } },
+          { name: "edit", status: "ok", arguments: { path: "small-edit.ts" } },
+        ] },
+      })],
+    }, { branchEntries });
+    const { compaction } = await compact(event, makeCtx());
+    expect(compaction.details).toEqual({
+      readFiles: ["deep-read.ts", "seen.ts", "small-read.ts"],
+      modifiedFiles: ["edited.ts", "small-edit.ts", "small-write.ts", "written.ts"],
+    });
+  });
+
+  it("carries the last custom lists into a subsequent custom or native compaction", async () => {
+    const { getCompactModelKey } = await import("../settings.js");
+    const next = () => makeEvent({
+      isSplitTurn: true,
+      turnPrefixMessages: [{ role: "assistant", content: [patch("p", "prior.ts")] }, result("patch", "p")],
+    }, { branchEntries: [
+      { type: "compaction", fromHook: true, details: { readFiles: [], modifiedFiles: ["obsolete.ts"] } },
+      { type: "compaction", fromHook: true, details: { readFiles: ["prior.ts", "read.ts"], modifiedFiles: ["src/a.ts"] } },
+    ] });
+    const { compaction } = await compact(next(), makeCtx());
+    expect(compaction.details).toEqual({
+      readFiles: ["read.ts"],
+      modifiedFiles: ["prior.ts", "src/a.ts", "src/b.ts"],
+    });
+
+    vi.mocked(getCompactModelKey).mockReturnValueOnce("");
+    const event = next();
+    expect(await compact(event, makeCtx())).toBeUndefined();
+    expect(event.preparation.fileOps.edited).toEqual(new Set(["src/a.ts", "prior.ts"]));
+    expect(event.preparation.fileOps.read.has("read.ts")).toBe(true);
   });
 });
 
