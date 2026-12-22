@@ -181,6 +181,31 @@ describe("file-times", () => {
     }));
   });
 
+  it("a failed read neither grants patch access nor refreshes a stale marker", () => {
+    const file = path.join(tmpDir, "read-error.txt");
+    fs.writeFileSync(file, "data");
+    const { hooks } = createTrackMtimeModule(tracker);
+    const entries: unknown[] = [];
+    const pi = { appendEntry: (customType: string, data: unknown) => entries.push({ customType, data }) };
+    const read = (isError: boolean) => hooks.tool_result![0](
+      { toolName: "read", input: { path: file }, isError },
+      { cwd: tmpDir } as any,
+      pi as any,
+    );
+
+    read(true);
+    expect(tracker.check(file, file)).toContain("File not read yet");
+    expect(entries).toHaveLength(0);
+
+    read(false);
+    expect(tracker.check(file, file)).toBeUndefined();
+    const future = new Date(Date.now() + 10_000);
+    fs.utimesSync(file, future, future);
+    read(true);
+    expect(tracker.check(file, file)).toContain("File modified since last read");
+    expect(entries).toHaveLength(1);
+  });
+
   it("blocks patch when a different part of the file changed after read", () => {
     const filePath = path.join(tmpDir, "stale-patch.txt");
     fs.writeFileSync(filePath, "target=1\nexternal=1\n");

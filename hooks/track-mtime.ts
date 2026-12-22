@@ -1,7 +1,7 @@
 /**
  * track-mtime — file mtime tracking for stale-read protection.
  *
- * - `read` tool records mtime when the LLM reads a file
+ * - A successful `read` records the mtime of the file the LLM saw
  * - `patch` tool checks mtime before editing — rejects if file changed since last read
  * - `patch` tool updates mtime after a successful write
  *
@@ -139,11 +139,9 @@ export function createTrackMtimeModule(tracker: FileTimeTracker): Module {
       ],
       tool_result: [
         (event, ctx, pi) => {
-          if (!READ_WRITE_EDIT_PATCH.has(event.toolName)) return;
+          if (event.isError || !READ_WRITE_EDIT_PATCH.has(event.toolName)) return;
           const filePath = (event.input as any)?.path;
           if (typeof filePath !== "string" || !filePath.trim()) return;
-          // For read: always record. For write/edit/patch: only on success.
-          if (event.toolName !== "read" && event.isError) return;
           const cwd: string = ctx.cwd ?? process.cwd();
           const absPath = resolveAbsolutePath(cwd, filePath);
           tracker.record(absPath);
